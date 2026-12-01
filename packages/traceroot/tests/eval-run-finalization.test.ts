@@ -253,6 +253,77 @@ describe('a cancelled run does not wait on a close that never answers', () => {
     },
   );
 
+  it(
+    'stops waiting for a close already under way once a signal arrives, and keeps the run completed',
+    { timeout: 30_000 },
+    async () => {
+      const controller = new AbortController();
+      let abortedAt = 0;
+      let closedAs: string | null | undefined;
+      // Takes the request closing an ordinary run and never answers it; the signal arrives 100 ms
+      // into the wait.
+      class SilentClose extends FakeTransport {
+        finishRun(_run: RunHandle, status?: string | null): Promise<UploadState> {
+          closedAs = status;
+          setTimeout(() => {
+            abortedAt = performance.now();
+            controller.abort();
+          }, 100);
+          return new Promise<UploadState>(() => {});
+        }
+      }
+      const run = await evaluate({
+        name: 'r',
+        dataset: ds(3),
+        task: echo,
+        scorers: [ok],
+        transport: new SilentClose(),
+        signal: controller.signal,
+      });
+      const waited = performance.now() - abortedAt;
+
+      // Every case had completed, so the close under way asked for the status the run derives,
+      // and the signal leaves that status alone: the run is handed back, not cancelled.
+      assert.equal(closedAs, null);
+      assert.deepEqual(run.itemResults.map((r) => r.caseId).sort(), ['c0', 'c1', 'c2']);
+      assert.equal(run.uploadState.closeConfirmed, false);
+      assert.equal(run.uploadState.failedResultCount, 0);
+      assert.equal(run.uploadState.unconfirmedResultCount, 0);
+      // The run is handed back once the budget after the signal runs out.
+      assert.ok(waited >= CANCEL_SAVE_MS - 50, `finalized after ${waited} ms, before the budget`);
+      assert.ok(waited < CANCEL_SAVE_MS + 500, `finalized after ${waited} ms`);
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+    },
+  );
+
+  it('saves the run completed when its close fails after a signal arrives', async () => {
+    const controller = new AbortController();
+    // Takes the request closing an ordinary run, the signal arrives 100 ms into the wait, and
+    // TraceRoot then answers with an error.
+    class FailingClose extends FakeTransport {
+      finishRun(): Promise<UploadState> {
+        setTimeout(() => controller.abort(), 100);
+        return new Promise<UploadState>((_resolve, reject) =>
+          setTimeout(() => reject(new Error('HTTP 400: /complete rejected the payload')), 200),
+        );
+      }
+    }
+    const run = await evaluate({
+      name: 'r',
+      dataset: ds(3),
+      task: echo,
+      scorers: [ok],
+      transport: new FailingClose(),
+      signal: controller.signal,
+    });
+
+    // Not an EvalCompletionError with nothing to save: the run is handed back with its cases.
+    assert.deepEqual(run.itemResults.map((r) => r.caseId).sort(), ['c0', 'c1', 'c2']);
+    assert.equal(run.uploadState.closeConfirmed, false);
+    assert.equal(run.uploadState.failedResultCount, 0);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  });
+
   it('leaves no listener on the signal when the run fails to register', async () => {
     const controller = new AbortController();
     class FailingRegistration extends FakeTransport {

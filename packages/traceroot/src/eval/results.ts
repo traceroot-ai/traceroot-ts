@@ -149,9 +149,10 @@ export interface UploadState {
   /** Results a cancelled run kept whose upload TraceRoot hadn't acknowledged when the run was
    *  saved, so TraceRoot may or may not have them. The engine always sets it. */
   unconfirmedResultCount?: number;
-  /** Whether TraceRoot acknowledged closing the run. False only for a cancelled run whose close
-   *  failed or wasn't acknowledged within its time to be saved, so the run may still be `running`
-   *  on TraceRoot. The engine always sets it; read as true when absent. */
+  /** Whether TraceRoot acknowledged closing the run. False only when a cancelled run's close
+   *  failed or wasn't acknowledged within its time to be saved, or a signal arrived while the
+   *  run was closing and the close wasn't acknowledged in that time, so the run may still be
+   *  `running` on TraceRoot. The engine always sets it; read as true when absent. */
   closeConfirmed?: boolean;
 }
 

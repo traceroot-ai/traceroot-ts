@@ -42,9 +42,21 @@ function scored() { return 1; }
 export const slowAck = new Evaluation({ name: 'slow-ack', dataset: data, task, scorers: [scored], maxConcurrency: 4 });
 `;
 
+// Two evaluations in one file, each of whose cases completes at once.
+const TWO_EVALUATIONS_SRC = `
+import { Dataset, Evaluation } from '${SDK}';
+const data = new Dataset('two');
+for (const id of ['a', 'b']) data.add({ id }, { id, expected: id });
+function task(input: { id: string }) { return input.id; }
+function scored() { return 1; }
+export const first = new Evaluation({ name: 'first', dataset: data, task, scorers: [scored] });
+export const second = new Evaluation({ name: 'second', dataset: data, task, scorers: [scored] });
+`;
+
 /** The fields of the runner's events and saved cases this test reads. */
 interface Event {
   type?: string;
+  name?: string;
   case_id?: string;
   status?: string;
   counts?: { cases: number };
@@ -145,7 +157,7 @@ function saved(runner: Runner) {
 /**
  * A TraceRoot host with just the endpoints an uploaded run calls. It saves every case result as it
  * arrives, but holds its reply to `heldCase`'s for `holdMs`. With `silentClose` it takes the
- * request closing the run and never answers it.
+ * request closing the run and never answers it. `closeArrived` settles once that request arrives.
  */
 async function fakeTraceRoot(
   options: { heldCase?: string; holdMs?: number; silentClose?: boolean } = {},
@@ -155,6 +167,8 @@ async function fakeTraceRoot(
   let completedAs: string | null = null;
   let arrived!: () => void;
   const heldArrived = new Promise<void>((resolve) => (arrived = resolve));
+  let closing!: () => void;
+  const closeArrived = new Promise<void>((resolve) => (closing = resolve));
   const timers: NodeJS.Timeout[] = [];
   const server = createServer((req, res) => {
     let body = '';
@@ -181,6 +195,7 @@ async function fakeTraceRoot(
       }
       if (url.endsWith('/complete')) {
         completedAs = JSON.parse(body).status;
+        closing();
         if (silentClose) return;
       }
       // Dataset metadata, completion, span export.
@@ -193,6 +208,7 @@ async function fakeTraceRoot(
     results,
     completedAs: () => completedAs,
     heldArrived,
+    closeArrived,
     close: () => {
       timers.forEach(clearTimeout);
       server.closeAllConnections();
@@ -329,6 +345,85 @@ describe('Ctrl+C while TraceRoot never answers closing the run', () => {
         // TraceRoot got the request closing the run as incomplete; it just never answered.
         assert.equal(host.completedAs(), 'incomplete');
         assert.deepEqual([...host.results].sort(), ['a', 'b', 'c']);
+      } finally {
+        stop(runner);
+        host.close();
+      }
+    },
+  );
+});
+
+describe('Ctrl+C once the run has started closing', () => {
+  it(
+    'stops waiting for the close, saves the run completed within the save budget, and exits 130',
+    { timeout: 60_000 },
+    async () => {
+      // Every case completes at once, and TraceRoot never answers the request closing the run.
+      const host = await fakeTraceRoot({ silentClose: true });
+      const runner = startRunner(UPLOADED_SRC, {
+        TRACEROOT_API_KEY: 'tr-test-key',
+        TRACEROOT_HOST_URL: host.url,
+        TRACEROOT_ENABLED: 'true',
+        TRACEROOT_EVAL_OPTIONS: JSON.stringify({ reporting: true }),
+      });
+      try {
+        await host.closeArrived;
+
+        const signalledAt = Date.now();
+        const { killed, code, signal } = await interrupt(runner);
+        assert.equal(killed, false, `the runner was still running ${GRACE_MS} ms after SIGINT`);
+        assert.deepEqual({ code, signal }, { code: 130, signal: null }, runner.output());
+
+        const { completed, last, run, runIds, caseIds, writtenAt } = saved(runner);
+        const after = writtenAt - signalledAt;
+        assert.ok(after < CANCEL_SAVE_MS + 1_000, `the run was saved ${after} ms after the signal`);
+        assert.deepEqual(last, { type: 'suite_completed', evaluations: 1, cancelled: true });
+        // Its cases were all done: the run keeps the status its close asked TraceRoot for.
+        assert.equal(host.completedAs(), 'completed');
+        assert.equal(completed.status, 'completed');
+        assert.equal(run.status, 'completed');
+        assert.equal(run.is_final, true);
+        assert.deepEqual(runIds, ['a', 'b', 'c', 'slow']);
+        assert.deepEqual(caseIds, ['a', 'b', 'c', 'slow']);
+        assert.equal(run.upload.close_confirmed, false);
+        assert.equal(run.upload.unconfirmed_result_count, 0);
+        assert.equal(run.upload.failed_result_count, 0);
+        assert.deepEqual([...host.results].sort(), ['a', 'b', 'c', 'slow']);
+      } finally {
+        stop(runner);
+        host.close();
+      }
+    },
+  );
+
+  it(
+    'keeps that evaluation completed and does not start the next one',
+    { timeout: 60_000 },
+    async () => {
+      const host = await fakeTraceRoot({ silentClose: true });
+      const runner = startRunner(TWO_EVALUATIONS_SRC, {
+        TRACEROOT_API_KEY: 'tr-test-key',
+        TRACEROOT_HOST_URL: host.url,
+        TRACEROOT_ENABLED: 'true',
+        TRACEROOT_EVAL_OPTIONS: JSON.stringify({ reporting: true }),
+      });
+      try {
+        // The first evaluation is closing.
+        await host.closeArrived;
+
+        const { killed, code, signal } = await interrupt(runner);
+        assert.equal(killed, false, `the runner was still running ${GRACE_MS} ms after SIGINT`);
+        assert.deepEqual({ code, signal }, { code: 130, signal: null }, runner.output());
+
+        const { events, completed, last, run } = saved(runner);
+        const started = events.filter((e) => e.type === 'evaluation_started').map((e) => e.name);
+        assert.deepEqual(started, ['first']);
+        assert.equal(completed.name, 'first');
+        assert.equal(completed.status, 'completed');
+        assert.equal(run.status, 'completed');
+        assert.equal(run.upload.close_confirmed, false);
+        assert.deepEqual(last, { type: 'suite_completed', evaluations: 1, cancelled: true });
+        assert.deepEqual([...host.results].sort(), ['a', 'b']);
       } finally {
         stop(runner);
         host.close();
