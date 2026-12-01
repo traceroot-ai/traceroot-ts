@@ -480,3 +480,47 @@ describe('SIGTERM or SIGHUP while a case is stalled', () => {
     );
   }
 });
+
+describe('SIGTERM or SIGHUP once the run has started closing', () => {
+  for (const sig of ['SIGTERM', 'SIGHUP'] as const) {
+    it(
+      `${sig} stops waiting for the close and saves the run completed within the save budget, as Ctrl+C does`,
+      { timeout: 60_000 },
+      async () => {
+        // Every case completes at once, and TraceRoot never answers the request closing the run.
+        const host = await fakeTraceRoot({ silentClose: true });
+        const runner = startRunner(UPLOADED_SRC, {
+          TRACEROOT_API_KEY: 'tr-test-key',
+          TRACEROOT_HOST_URL: host.url,
+          TRACEROOT_ENABLED: 'true',
+          TRACEROOT_EVAL_OPTIONS: JSON.stringify({ reporting: true }),
+        });
+        try {
+          await host.closeArrived;
+
+          const signalledAt = Date.now();
+          const { killed, code, signal } = await interrupt(runner, sig);
+          assert.equal(killed, false, `the runner was still running ${GRACE_MS} ms after ${sig}`);
+          assert.deepEqual({ code, signal }, { code: 130, signal: null }, runner.output());
+
+          const { completed, last, run, runIds, caseIds, writtenAt } = saved(runner);
+          const after = writtenAt - signalledAt;
+          assert.ok(after < CANCEL_SAVE_MS + 1_000, `the run was saved ${after} ms after ${sig}`);
+          assert.deepEqual(last, { type: 'suite_completed', evaluations: 1, cancelled: true });
+          // Its cases were all done: the run keeps the status its close asked TraceRoot for.
+          assert.equal(host.completedAs(), 'completed');
+          assert.equal(completed.status, 'completed');
+          assert.equal(run.status, 'completed');
+          assert.equal(run.is_final, true);
+          assert.deepEqual(runIds, ['a', 'b', 'c', 'slow']);
+          assert.deepEqual(caseIds, ['a', 'b', 'c', 'slow']);
+          assert.equal(run.upload.close_confirmed, false);
+          assert.deepEqual([...host.results].sort(), ['a', 'b', 'c', 'slow']);
+        } finally {
+          stop(runner);
+          host.close();
+        }
+      },
+    );
+  }
+});
