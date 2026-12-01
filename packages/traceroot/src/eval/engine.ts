@@ -91,7 +91,9 @@ export interface EvaluateOptions {
    *  except a result already sent and waiting on its acknowledgement, which is kept and counted
    *  in `UploadState.unconfirmedResultCount`. Closing the run gets what is left of
    *  {@link CANCEL_SAVE_MS}; one not acknowledged by then is left, with
-   *  `UploadState.closeConfirmed` false. */
+   *  `UploadState.closeConfirmed` false. A signal that arrives once the cases are done, while the
+   *  run is closing, leaves the run's status as the close asked for it: the close gets
+   *  {@link CANCEL_SAVE_MS} from the signal, and one not acknowledged by then is left the same way. */
   signal?: AbortSignal;
 }
 
@@ -990,41 +992,50 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     const status = cancelled || bodyFailed ? 'incomplete' : null;
     const emitted: Record<string, string[]> = {};
     for (const [def, metrics] of emittedOwnership) emitted[def] = [...metrics].sort();
+    // What is left of CANCEL_SAVE_MS: all of it while the signal hasn't aborted.
+    const saveTimeLeft = Math.max(
+      0,
+      (aborted.at() ?? performance.now()) + CANCEL_SAVE_MS - performance.now(),
+    );
+    // A run saved with the cases it completed although TraceRoot didn't confirm its close.
+    const unconfirmedClose = (): UploadState => ({
+      status: 'uploaded',
+      dashboardUrl: null,
+      failedResultCount: droppedResults.length,
+      unconfirmedResultCount: unconfirmedResults,
+      closeConfirmed: false,
+    });
     try {
       // A cancelled run's close gets what is left of CANCEL_SAVE_MS, so the run is saved in time
-      // whatever TraceRoot does. Any other run's close is unbounded beyond the transport's own.
-      const closing = cancelled
-        ? closeWithin(
-            active,
-            run,
-            status,
-            emitted,
-            Math.max(0, (aborted.at() ?? performance.now()) + CANCEL_SAVE_MS - performance.now()),
-          )
-        : active.finishRun(run, status, emitted);
-      uploadState = {
-        ...(await closing),
-        failedResultCount: droppedResults.length,
-        unconfirmedResultCount: unconfirmedResults,
-        closeConfirmed: true,
-      };
+      // whatever TraceRoot does. Any other run's close is unbounded beyond the transport's own
+      // until a signal arrives while it waits: the run then stops waiting once what is left of
+      // CANCEL_SAVE_MS runs out (null), and is saved whatever the close does, with the status its
+      // close asked for.
+      const closed = await (cancelled
+        ? closeWithin(active, run, status, emitted, saveTimeLeft)
+        : drainOnAbort(active.finishRun(run, status, emitted), options.signal, saveTimeLeft));
+      uploadState =
+        closed === null
+          ? unconfirmedClose()
+          : {
+              ...closed,
+              failedResultCount: droppedResults.length,
+              unconfirmedResultCount: unconfirmedResults,
+              closeConfirmed: true,
+            };
     } catch (completionErr) {
       if (bodyFailed) {
         attachCompletionFailure(bodyError, completionErr);
-      } else if (cancelled) {
+      } else if (cancelled || options.signal?.aborted) {
         // Cancellation is the caller's story (Ctrl-C is not a backend fault) and it is what this
         // path documents raising. An EvalCompletionError thrown here would REPLACE that identity,
         // leaving an aborted run indistinguishable from a broken backend — so remember the
         // failure and let the CancelledError below carry it as secondary context.
-        cancelCompletionError = completionErr;
+        if (cancelled) cancelCompletionError = completionErr;
         // The run is still saved with the cases it completed, saying its close wasn't confirmed.
-        uploadState = {
-          status: 'uploaded',
-          dashboardUrl: null,
-          failedResultCount: droppedResults.length,
-          unconfirmedResultCount: unconfirmedResults,
-          closeConfirmed: false,
-        };
+        // So is a run a signal reached while it was closing: once the signal has arrived, the run
+        // is saved in time whatever the close does.
+        uploadState = unconfirmedClose();
       } else {
         // The run itself succeeded: one clear error naming the completion failure, with the
         // transport error carried as data rather than chained into a cause chain.
