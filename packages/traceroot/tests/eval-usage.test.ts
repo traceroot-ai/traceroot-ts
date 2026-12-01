@@ -356,6 +356,103 @@ describe('what counts as an LLM call', () => {
     assert.equal(task.output_tokens, 11);
   });
 
+  it('a call that reported no usage takes it from the LLM span that wraps it alone', async () => {
+    // A framework's LLM span reports the usage; the provider call inside it, streamed, reports none.
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      const framework = llm({
+        'llm.token_count.prompt': 11,
+        'llm.token_count.completion': 7,
+        'llm.cost.total': 0.001,
+      });
+      llm({}, framework).end();
+      framework.end();
+    });
+    const { task } = await rec.finish();
+    assert.deepEqual(
+      task,
+      bucket({ ...reported(1, 11, 7), cost: 0.001, llm_calls_with_cost: 1, currency: 'USD' }),
+    );
+  });
+
+  it('never takes usage from a wrapper around several calls', async () => {
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      const framework = llm({
+        'llm.token_count.prompt': 11,
+        'llm.token_count.completion': 7,
+        'llm.cost.total': 0.001,
+      });
+      const chain = span({ 'openinference.span.kind': 'CHAIN' }, framework);
+      llm({}, chain).end();
+      llm({}, framework).end();
+      chain.end();
+      framework.end();
+    });
+    const { task } = await rec.finish();
+    assert.deepEqual(task, bucket({ llm_calls: 2 }));
+  });
+
+  it('a call keeps the usage it reported, and takes only a price it lacks', async () => {
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      const wrapper = { 'llm.token_count.prompt': 11, 'llm.token_count.completion': 7 };
+      const priced = llm({ ...wrapper, 'llm.cost.total': 0.001 });
+      llm(
+        {
+          'llm.token_count.prompt': 5,
+          'llm.token_count.completion': 3,
+          'llm.cost.total': 0.0005,
+        },
+        priced,
+      ).end();
+      priced.end();
+      const framework = llm({ ...wrapper, 'llm.cost.total': 0.002 });
+      llm({ 'llm.token_count.prompt': 5, 'llm.token_count.completion': 3 }, framework).end();
+      framework.end();
+    });
+    const { task } = await rec.finish();
+    assert.deepEqual(
+      task,
+      bucket({ ...reported(2, 10, 6), cost: 0.0025, llm_calls_with_cost: 2, currency: 'USD' }),
+    );
+  });
+
+  it('a cost of 0 on a call that reported no tokens is not a price', async () => {
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      // Missing telemetry, with no wrapper to take a price from: unpriced.
+      llm({ 'llm.cost.total': 0 }).end();
+      // A call that reported tokens and cost 0 was free.
+      llm({ 'llm.token_count.prompt': 4, 'llm.cost.total': 0 }).end();
+    });
+    const { task } = await rec.finish();
+    assert.deepEqual(
+      task,
+      bucket({
+        llm_calls: 2,
+        input_tokens: 4,
+        llm_calls_with_input_tokens: 1,
+        cost: 0,
+        llm_calls_with_cost: 1,
+        currency: 'USD',
+      }),
+    );
+  });
+
+  it('a call never takes usage from a span of the other role', async () => {
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      const wrapper = llm({ 'llm.token_count.prompt': 11, 'llm.token_count.completion': 7 });
+      withUsageScope(rec, 'scorer', () => llm({}, wrapper).end());
+      wrapper.end();
+    });
+    const usage = await rec.finish();
+    // The task's span wraps no task call, so it is the task's own call.
+    assert.deepEqual(usage.task, reported(1, 11, 7));
+    assert.deepEqual(usage.scorers, bucket({ llm_calls: 1 }));
+  });
+
   it('never counts AGENT / CHAIN / TOOL spans, even with aggregate tokens', async () => {
     const rec = new CaseUsageRecorder();
     withUsageScope(rec, 'task', () => {

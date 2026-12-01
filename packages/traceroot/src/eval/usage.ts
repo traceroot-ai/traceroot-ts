@@ -5,7 +5,9 @@
 // concurrent cases never see each other's scope). The collector, a span processor on whichever
 // provider the run's spans reach, keys every span started inside a scope by its span id. When the
 // case completes, its ended LLM calls are summed per role, counting only leaf LLM spans: an LLM
-// span with an LLM-kind descendant wraps the provider call and would count it twice.
+// span with an LLM-kind descendant wraps the provider call and would count it twice. A counted
+// call that reported no tokens, or no price, takes them from its nearest LLM ancestor when that
+// ancestor wraps this call alone, the rule TraceRoot applies to the same spans when it ingests them.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Attributes, Context } from '@opentelemetry/api';
@@ -38,7 +40,7 @@ export interface UsageBucket {
   reasoning_tokens: number | null;
   llm_calls_with_reasoning_tokens: number;
   /** Sum of the reported `llm.cost.total`, null when no call reported one. Never priced here, so
-   *  an unreported cost is unknown, not 0. */
+   *  an unreported cost is unknown, not 0, and so is a cost of 0 on a call that reported no tokens. */
   cost: number | null;
   llm_calls_with_cost: number;
   currency: 'USD' | null;
@@ -130,6 +132,28 @@ function first(attrs: Attributes, keys: string[], read: (v: unknown) => number |
     if (value !== null) return value;
   }
   return null;
+}
+
+/** Whether a call reported any input, output or total tokens. */
+function hasUsage(call: CallReading): boolean {
+  return Boolean(call.input || call.output || call.total);
+}
+
+/** A call's cost if it is a real price, else null: 0 on a call that reported no tokens is missing
+ *  telemetry, not a free call. */
+function price(call: CallReading): number | null {
+  return call.cost === null || (!call.cost && !hasUsage(call)) ? null : call.cost;
+}
+
+/**
+ * What a counted call adds, given `wrapper`, the LLM span that wraps it alone (if any). The call's
+ * own figures stand. It takes the wrapper's tokens, all together, when it reported none, and the
+ * wrapper's price when it has none of its own. Tokens and cost are taken separately: a call can
+ * report tokens without a price, or a price without tokens.
+ */
+function counted(call: CallReading, wrapper: CallReading | null): CallReading {
+  const tokens = wrapper !== null && !hasUsage(call) && hasUsage(wrapper) ? wrapper : call;
+  return { ...tokens, cost: price(call) ?? (wrapper === null ? null : price(wrapper)) };
 }
 
 function readCall(attrs: Attributes): CallReading {
@@ -244,16 +268,23 @@ const scopes = new AsyncLocalStorage<Scope>();
 /** Records one case's LLM calls from the moment it is created until finish() or close(). */
 export class CaseUsageRecorder {
   private closed = false;
-  // Every span started inside this case's scopes, by span id, with its parent's span id: the
-  // ancestry the leaf rule walks, through non-LLM spans too.
+  // Every span started inside this case's scopes, by span id, with its parent's span id when the
+  // parent started in the same role: the ancestry the leaf and wrapper rules walk, through non-LLM
+  // spans too. A task span is never a scorer call's ancestor, nor the other way round.
   private readonly parents = new Map<string, string | undefined>();
+  private readonly roles = new Map<string, UsageRole>();
   private readonly open = new Set<string>();
   private readonly calls = new Map<string, { role: UsageRole; reading: CallReading }>();
 
   /** @internal Collector hook. */
-  _started(spanId: string, parentSpanId: string | undefined): boolean {
+  _started(spanId: string, parentSpanId: string | undefined, role: UsageRole): boolean {
     if (this.closed) return false;
-    this.parents.set(spanId, parentSpanId);
+    const parent =
+      parentSpanId !== undefined && this.roles.get(parentSpanId) === role
+        ? parentSpanId
+        : undefined;
+    this.parents.set(spanId, parent);
+    this.roles.set(spanId, role);
     this.open.add(spanId);
     return true;
   }
@@ -283,18 +314,46 @@ export class CaseUsageRecorder {
     this.close();
     const wrappers = new Set<string>();
     for (const id of this.calls.keys()) {
-      const seen = new Set<string>();
-      for (let p = this.parents.get(id); p !== undefined && !seen.has(p); p = this.parents.get(p)) {
-        seen.add(p);
-        if (this.calls.has(p)) wrappers.add(p);
-      }
+      for (const p of this.ancestors(id)) if (this.calls.has(p)) wrappers.add(p);
+    }
+    // The counted calls beneath each span, so a call only takes figures from an ancestor whose
+    // figures are that call's alone.
+    const callsUnder = new Map<string, number>();
+    for (const id of this.calls.keys()) {
+      if (wrappers.has(id)) continue;
+      for (const p of this.ancestors(id)) callsUnder.set(p, (callsUnder.get(p) ?? 0) + 1);
     }
     const usage: CaseUsage = { task: emptyBucket(), scorers: emptyBucket() };
     for (const [id, call] of this.calls) {
       if (wrappers.has(id)) continue;
-      addCall(call.role === 'task' ? usage.task : usage.scorers, call.reading);
+      const reading = counted(call.reading, this.soleWrapper(id, callsUnder));
+      addCall(call.role === 'task' ? usage.task : usage.scorers, reading);
     }
     return usage;
+  }
+
+  /** `id`'s ancestors within its role, nearest first. */
+  private ancestors(id: string): string[] {
+    const seen: string[] = [];
+    for (
+      let p = this.parents.get(id);
+      p !== undefined && !seen.includes(p);
+      p = this.parents.get(p)
+    )
+      seen.push(p);
+    return seen;
+  }
+
+  /** The reading of counted call `id`'s nearest LLM ancestor when that ancestor wraps this call
+   *  alone, else null. The walk stops at the first ancestor above another counted call too, and
+   *  the nearest LLM ancestor decides: nothing above it is this call's alone. */
+  private soleWrapper(id: string, callsUnder: Map<string, number>): CallReading | null {
+    for (const p of this.ancestors(id)) {
+      if (callsUnder.get(p) !== 1) return null;
+      const call = this.calls.get(p);
+      if (call !== undefined) return call.reading;
+    }
+    return null;
   }
 }
 
@@ -319,7 +378,7 @@ export class UsageCollector implements SpanProcessor {
       if (scope === undefined) return;
       const spanId = span.spanContext().spanId;
       const parent = span.parentSpanId;
-      if (scope.recorder._started(spanId, parent)) this.tracked.set(spanId, scope);
+      if (scope.recorder._started(spanId, parent, scope.role)) this.tracked.set(spanId, scope);
     } catch {
       // Usage capture must never break the span it observes.
     }
