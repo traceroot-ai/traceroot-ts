@@ -99,3 +99,43 @@ describe('wireInstrumentations() lazy loading', () => {
     assert.ok(result.stdout.includes('OK'));
   });
 });
+
+describe('wireInstrumentations() unknown instrumentModules keys', () => {
+  it('warns about an unsupported key and still wires the supported ones', () => {
+    const result = runScript(`
+      const Module = require('node:module');
+      const orig = Module._load;
+      let patched = false;
+      Module._load = function(request, ...rest) {
+        if (request === '@arizeai/openinference-instrumentation-anthropic')
+          return { AnthropicInstrumentation: class { manuallyInstrument() { patched = true; } } };
+        return orig.apply(this, [request, ...rest]);
+      };
+      const warnings = [];
+      console.warn = (...args) => warnings.push(args.join(' '));
+      const { wireInstrumentations } = require('./src/instrumentation.ts');
+      wireInstrumentations({ gemini: { name: 'mock' }, anthropic: { name: 'mock' } });
+      console.log(JSON.stringify({ patched, warnings }));
+    `);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const { patched, warnings } = JSON.parse(result.stdout.trim().split('\n').pop()!);
+    assert.equal(patched, true);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /unknown instrumentModules key: gemini\./);
+    assert.match(warnings[0], /Supported keys: .*anthropic/);
+  });
+
+  it('does not warn when every key is supported', () => {
+    const result = runScript(`
+      const warnings = [];
+      console.warn = (...args) => warnings.push(args.join(' '));
+      const { wireInstrumentations } = require('./src/instrumentation.ts');
+      wireInstrumentations({ claudeAgentSDK: { query: function() {} } });
+      wireInstrumentations({});
+      console.log(JSON.stringify({ warnings }));
+    `);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const { warnings } = JSON.parse(result.stdout.trim().split('\n').pop()!);
+    assert.deepEqual(warnings, []);
+  });
+});
