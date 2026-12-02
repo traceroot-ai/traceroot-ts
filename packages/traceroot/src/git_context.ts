@@ -27,7 +27,7 @@ function normalizeSlashes(p: string): string {
 }
 
 function normalizeDriveLetter(p: string): string {
-  return p.replace(/^[A-Z]:(?=\/)/, (m) => m.toLowerCase());
+  return p.replace(/^[A-Z]:(?=\/|$)/, (m) => m.toLowerCase());
 }
 
 export function relativePath(

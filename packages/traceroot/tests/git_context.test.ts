@@ -202,16 +202,22 @@ describe('captureSourceLocation()', () => {
   });
 
   it('skips Windows backslash node_modules and SDK frames', () => {
-    const result = vm.runInNewContext(
-      'function sdkWrapper() { return captureSourceLocation(); }\nsdkWrapper();',
-      { captureSourceLocation },
-      { filename: 'C:\\app\\node_modules\\traceroot\\dist\\index.js' },
-    ) as ReturnType<typeof captureSourceLocation>;
+    for (const filename of [
+      'C:\\app\\node_modules\\traceroot\\dist\\index.js',
+      'C:\\repo\\packages\\traceroot\\dist\\index.js',
+      'C:\\repo\\packages\\traceroot\\src\\observe.ts',
+    ]) {
+      const result = vm.runInNewContext(
+        'function sdkWrapper() { return captureSourceLocation(); }\nsdkWrapper();',
+        { captureSourceLocation },
+        { filename },
+      ) as ReturnType<typeof captureSourceLocation>;
 
-    assert.ok(
-      result.functionName !== 'sdkWrapper',
-      `expected Windows node_modules frame to be skipped, got functionName=${result.functionName}`,
-    );
+      assert.ok(
+        result.functionName !== 'sdkWrapper',
+        `expected Windows frame (${filename}) to be skipped, got functionName=${result.functionName}`,
+      );
+    }
   });
 });
 
@@ -219,6 +225,7 @@ describe('relativePath()', () => {
   it('resolves Windows backslash paths against forward-slash git root and lowercase drive letters', () => {
     assert.equal(relativePath('C:\\app\\src\\index.ts', 'C:/app'), 'src/index.ts');
     assert.equal(relativePath('c:\\app\\src\\index.ts', 'C:/app'), 'src/index.ts');
+    assert.equal(relativePath('c:\\src\\index.ts', 'C:\\'), 'src/index.ts');
   });
 
   it('requires a path separator boundary after gitRoot', () => {
