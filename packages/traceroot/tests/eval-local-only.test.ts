@@ -9,9 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { trace, type Span } from '@opentelemetry/api';
 
-import { Dataset, Emitter, evaluate, runSuite } from '../src/eval';
+import { Dataset, Emitter, FakeTransport, evaluate, runSuite } from '../src/eval';
 import { TraceRoot, _resetForTesting } from '../src/traceroot';
-import { _isGlobalAutoInitSuppressed, startSpan } from '../src/spans';
+import { _isGlobalAutoInitSuppressed, _resetSpansState, startSpan } from '../src/spans';
+import { _resetObserveState, observe } from '../src/observe';
 import { CancelledError } from '../src/eval/engine';
 import { TraceRootSpanProcessor, _resetProcessorState } from '../src/processor';
 
@@ -194,6 +195,49 @@ describe('local-leak hardening + snapshot runner input', () => {
     },
   );
 
+  it('a local run never tells its case to call initialize(), with no context manager registered', async () => {
+    // Without one, the run's suppressed OTel context doesn't reach the case, so its spans are
+    // non-recording only because the run kept tracing from starting. That is the local run doing
+    // its job, not a forgotten initialize().
+    process.env['TRACEROOT_API_KEY'] = 'tr-ambient';
+    _resetSpansState();
+    _resetObserveState();
+    const warnings: string[] = [];
+    const restore = console.warn;
+    console.warn = (...a: unknown[]) => {
+      warnings.push(a.map(String).join(' '));
+    };
+    try {
+      const ds = new Dataset('quiet');
+      ds.add({ q: 1 }, { id: 'a' });
+      await evaluate({
+        name: 'quiet',
+        dataset: ds,
+        local: true,
+        task: async () => {
+          startSpan({ name: 'app' }).end();
+          await observe({ name: 'observed' }, async () => 1);
+          // observe() warns once per process: reset it so the generator path is checked too.
+          _resetObserveState();
+          for await (const _ of observe({ name: 'streamed' }, async function* () {
+            yield 1;
+          })) {
+            // drain
+          }
+          return 1;
+        },
+        scorers: [() => 1],
+      });
+    } finally {
+      console.warn = restore;
+    }
+    assert.equal(TraceRoot.isInitialized(), false);
+    assert.deepEqual(
+      warnings.filter((w) => w.includes('was not called')),
+      [],
+    );
+  });
+
   it('the runner runs an Evaluation whose dataset is a DatasetSnapshot (no caseIds crash)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'snaprun-'));
     const evalFile = join(dir, 'snap_eval.ts');
@@ -300,6 +344,45 @@ describe('local: true export suppression at the exporter boundary', () => {
       ['unrelated.work'],
       'a concurrent span outside the run still exports',
     );
+  });
+
+  it("a reported run started inside a local run's case still exports", async () => {
+    // The innermost run decides whether a case is local. Tracing comes up inside the local case,
+    // after the run set up its suppressed OTel context with no context manager to carry it, so
+    // that suppression doesn't reach the reported run either: only the local mark could drop it.
+    _resetSpansState();
+    let exported: string[] = [];
+    const outer = new Dataset('outer');
+    outer.add({ q: 1 }, { id: 'a' });
+    const inner = new Dataset('inner');
+    inner.add({ q: 2 }, { id: 'b' });
+    await evaluate({
+      name: 'outer',
+      dataset: outer,
+      local: true,
+      task: async () => {
+        exported = spyExporterAfterInit();
+        await evaluate({
+          name: 'inner',
+          dataset: inner,
+          transport: new FakeTransport(),
+          task: () => {
+            startSpan({ name: 'inner.app' }).end();
+            return 1;
+          },
+          scorers: [
+            function innerScore() {
+              return 1;
+            },
+          ],
+        });
+        // Back in the local case: still local.
+        startSpan({ name: 'outer.app' }).end();
+        return 1;
+      },
+      scorers: [() => 1],
+    });
+    assert.deepEqual([...exported].sort(), ['evaluation-item', 'inner.app', 'innerScore', 'task']);
   });
 
   it('a span created inside the suppressed run is non-recording — a late .end() never forwards', async () => {
