@@ -16,7 +16,7 @@ import {
 import type { Tracer } from '@opentelemetry/api';
 import { context, ROOT_CONTEXT } from '@opentelemetry/api';
 import { suppressTracing } from '@opentelemetry/core';
-import { runAsLocalEval } from '../local-eval';
+import { runAsEval } from '../local-eval';
 import { evalTracer } from './tracer';
 import { Dataset, DatasetSnapshot, DeferredScore, EvalCase, Score, ScorerContext } from './types';
 import {
@@ -907,7 +907,7 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
   // The lazy-init guard below is still needed for the case where no provider exists yet: a
   // suppressed context does not stop startSpan()/observe() from BOOTING the exporting provider,
   // so keep stopping that. Released in the finally (balanced, nestable via the depth counter). A
-  // case a cancelled run stopped waiting for is still marked by runAsLocalEval below, so it can't
+  // case a cancelled run stopped waiting for is still marked local by runAsEval below, so it can't
   // bring up the provider after that, or export through one something else brought up. A
   // reported run wants the global provider, so it is not suppressed.
   if (local) {
@@ -944,8 +944,8 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     // this context (and their auto-instrumented descendants) are non-recording, so they never
     // forward to the exporter — including late spans whose .end() fires after the run returns.
     const work = local
-      ? context.with(suppressTracing(context.active()), () => runAsLocalEval(runCases))
-      : runCases();
+      ? context.with(suppressTracing(context.active()), () => runAsEval(true, runCases))
+      : runAsEval(false, runCases);
     const raw = await drainOnAbort(work, options.signal, CANCEL_DRAIN_MS);
     if (raw === null) {
       // Cancelled, and a case was still running when the drain ran out. The cases that completed
