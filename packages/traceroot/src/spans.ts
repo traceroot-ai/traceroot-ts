@@ -170,11 +170,13 @@ export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): S
   // local run), so telling that caller to call initialize() would be wrong advice. A DEFAULT
   // tracer that does not record because the active context is suppressed (any startSpan()/
   // observe() call made from inside a local run's task) is the same kind of deliberate choice,
-  // just made via the context instead of via tracerOverride -- same exemption.
+  // just made via the context instead of via tracerOverride -- same exemption. Without a context
+  // manager that suppression doesn't reach the task, so the local-run mark exempts it too.
   if (
     !tracerOverride &&
     !otel.isRecording() &&
     !isTracingSuppressed(context.active()) &&
+    !inLocalEval() &&
     !_hasWarnedUninit
   ) {
     _hasWarnedUninit = true;
