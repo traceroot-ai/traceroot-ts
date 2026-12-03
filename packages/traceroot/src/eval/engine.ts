@@ -16,6 +16,7 @@ import {
 import type { Tracer } from '@opentelemetry/api';
 import { context, ROOT_CONTEXT } from '@opentelemetry/api';
 import { suppressTracing } from '@opentelemetry/core';
+import { runAsLocalEval } from '../local-eval';
 import { evalTracer } from './tracer';
 import { Dataset, DatasetSnapshot, DeferredScore, EvalCase, Score, ScorerContext } from './types';
 import {
@@ -549,7 +550,8 @@ async function runCase(
   drain?.unacknowledged.set(evalCase, result);
   try {
     await transport.recordItemResult(run, result);
-    await transport.recordScores(run, result.caseId, result.scores);
+    // A run that stopped waiting while the result was sent is closed by now: no scores for it.
+    if (!drain?.abandoned) await transport.recordScores(run, result.caseId, result.scores);
   } catch (err) {
     // Reporting is best-effort; the computed result is still returned. But a dropped result must
     // not be invisible — it is counted onto the run's upload state, so a run that completes
@@ -832,9 +834,10 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
   // a different context is unaffected, and a span that escapes the run's context still exports.
   // The lazy-init guard below is still needed for the case where no provider exists yet: a
   // suppressed context does not stop startSpan()/observe() from BOOTING the exporting provider,
-  // so keep stopping that. Released in the finally (balanced, nestable via the depth counter), or,
-  // when a cancelled run stopped waiting for a case, once that case settles. A reported run wants
-  // the global provider, so it is not suppressed.
+  // so keep stopping that. Released in the finally (balanced, nestable via the depth counter). A
+  // case a cancelled run stopped waiting for is still marked by runAsLocalEval below, so it can't
+  // bring up the provider after that, or export through one something else brought up. A
+  // reported run wants the global provider, so it is not suppressed.
   if (local) {
     _pushSuppressGlobalAutoInit();
   }
@@ -864,12 +867,13 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
         drain,
       );
     });
-  let work: Promise<(EvalItemResult | null)[]> | undefined;
   try {
     // Scope suppression to exactly the case-execution phase of a local run: spans created under
     // this context (and their auto-instrumented descendants) are non-recording, so they never
     // forward to the exporter — including late spans whose .end() fires after the run returns.
-    work = local ? context.with(suppressTracing(context.active()), runCases) : runCases();
+    const work = local
+      ? context.with(suppressTracing(context.active()), () => runAsLocalEval(runCases))
+      : runCases();
     const raw = await drainOnAbort(work, options.signal, CANCEL_DRAIN_MS);
     if (raw === null) {
       // Cancelled, and a case was still running when the drain ran out. The cases that completed
@@ -895,13 +899,7 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     throw err;
   } finally {
     if (local) {
-      // A case the cancelled run stopped waiting for is still running. Until it settles it must not
-      // bring up the exporting provider, any more than it could while the run waited for it.
-      if (drain.abandoned && work !== undefined) {
-        void work.then(_popSuppressGlobalAutoInit, _popSuppressGlobalAutoInit);
-      } else {
-        _popSuppressGlobalAutoInit();
-      }
+      _popSuppressGlobalAutoInit();
     }
     reporter?.finish();
     // Finish the run inside finally so a mid-run failure never leaves it open on the backend.

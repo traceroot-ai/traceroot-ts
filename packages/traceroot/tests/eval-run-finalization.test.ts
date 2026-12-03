@@ -257,7 +257,7 @@ describe('a cancelled run keeps a result whose upload is not yet acknowledged', 
   // late. Leaving it out when the drain runs out would save fewer cases here than TraceRoot shows,
   // with nothing to say why.
   it(
-    'reports it once, counts it as unconfirmed, and still leaves out a case still computing',
+    'reports it once as unconfirmed, writes no scores to the closed run, and leaves out a case still computing',
     { timeout: 20_000 },
     async () => {
       let acknowledge!: () => void;
@@ -315,7 +315,9 @@ describe('a cancelled run keeps a result whose upload is not yet acknowledged', 
         assert.deepEqual([...completed].sort(), ['a', 'b', 'c', 'slow']);
         const uploaded = t.calls.filter((call) => call[0] === 'record_item_result');
         assert.ok(!uploaded.some((call) => call[1] === 'stalled'), 'the stalled case was uploaded');
-        assert.ok(!t.calls.slice(callsAtFinish).some((call) => call[1] === 'stalled'));
+        // Nothing follows the close: not the stalled case, and no score write for the slow result
+        // once its reply arrives.
+        assert.deepEqual(t.calls.slice(callsAtFinish), []);
         assert.deepEqual(unhandled, []);
       } finally {
         process.off('unhandledRejection', onUnhandled);
