@@ -19,6 +19,7 @@ import {
   withForcedTraceId,
 } from './trace-id';
 import { contextWithoutProjectId, contextWithProjectId, shouldAttachProjectId } from './project-id';
+import { inLocalEval } from './local-eval';
 
 export interface Span {
   readonly spanId: string;
@@ -93,6 +94,8 @@ let _hasWarnedUninit = false;
 // runs a local run's cases under context.with(suppressTracing(...)), so any span started on
 // that context is non-recording and never exported. That mechanism is origin-scoped — a
 // concurrent reported run on a different context still exports normally (traceroot-ai/traceroot#1969).
+// A local run's cases are also marked in local-eval.ts, so one still running after the run returned
+// (a cancelled run stops waiting for it) stays suppressed once the count is back to 0.
 let _suppressGlobalAutoInitDepth = 0;
 export function _pushSuppressGlobalAutoInit(): void {
   _suppressGlobalAutoInitDepth += 1;
@@ -101,7 +104,7 @@ export function _popSuppressGlobalAutoInit(): void {
   _suppressGlobalAutoInitDepth = Math.max(0, _suppressGlobalAutoInitDepth - 1);
 }
 export function _isGlobalAutoInitSuppressed(): boolean {
-  return _suppressGlobalAutoInitDepth > 0;
+  return _suppressGlobalAutoInitDepth > 0 || inLocalEval();
 }
 
 export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): Span {
@@ -117,7 +120,7 @@ export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): S
     if (
       process.env['TRACEROOT_API_KEY'] &&
       !TraceRoot.isInitialized() &&
-      _suppressGlobalAutoInitDepth === 0
+      !_isGlobalAutoInitSuppressed()
     ) {
       TraceRoot.initialize();
     }
