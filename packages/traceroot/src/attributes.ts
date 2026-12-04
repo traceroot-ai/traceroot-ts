@@ -60,18 +60,28 @@ export function applyModel(
   }
 }
 
+// Write every count the caller supplied, even 0: an LLM span with no token counts
+// gets its tokens and cost estimated from its text on ingest. Missing, undefined
+// and null fields write nothing.
+const supplied = (n: number | undefined): boolean => n != null;
+
 export function applyUsage(span: Span, usage: TokenUsage): void {
   const input = usage.input ?? 0;
   const cacheRead = usage.cacheRead ?? 0;
   const cacheWrite = usage.cacheWrite ?? 0;
   const output = usage.output ?? 0;
   const prompt = input + cacheRead + cacheWrite; // GROSS
-  if (prompt > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_PROMPT, prompt);
-  if (output > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_COMPLETION, output);
+  const hasPrompt =
+    supplied(usage.input) || supplied(usage.cacheRead) || supplied(usage.cacheWrite);
+  const hasOutput = supplied(usage.output);
+  if (hasPrompt) span.setAttribute(OI_LLM_TOKEN_COUNT_PROMPT, prompt);
+  if (hasOutput) span.setAttribute(OI_LLM_TOKEN_COUNT_COMPLETION, output);
   const total = usage.total ?? prompt + output;
-  if (total > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_TOTAL, total);
-  if (cacheRead > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_CACHE_READ, cacheRead);
-  if (cacheWrite > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_CACHE_WRITE, cacheWrite);
+  if (supplied(usage.total) || hasPrompt || hasOutput) {
+    span.setAttribute(OI_LLM_TOKEN_COUNT_TOTAL, total);
+  }
+  if (supplied(usage.cacheRead)) span.setAttribute(OI_LLM_TOKEN_COUNT_CACHE_READ, cacheRead);
+  if (supplied(usage.cacheWrite)) span.setAttribute(OI_LLM_TOKEN_COUNT_CACHE_WRITE, cacheWrite);
   // Preserve the full object (incl. any custom keys) as a blob for completeness.
   const blob = trySerialize(usage);
   if (blob !== undefined) span.setAttribute(LLM_USAGE, blob);

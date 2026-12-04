@@ -202,8 +202,8 @@ export interface InitializeOptions {
   };
 }
 
-/** LLM token usage. Known fields map to OpenInference token-count keys;
- *  extra keys are preserved in the traceroot.llm.usage blob. */
+/** LLM token usage. Only `input`, `output`, `cacheRead`, `cacheWrite` and `total`
+ *  become token counts, including when they are 0. traceroot doesn't store other keys. */
 export interface TokenUsage {
   /** Uncached prompt tokens. */
   input?: number;

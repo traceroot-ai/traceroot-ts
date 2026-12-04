@@ -361,6 +361,39 @@ describe('branch coverage: getCurrentSpan + applyUsage edges', () => {
     assert.equal(s.attributes['llm.token_count.prompt_details.cache_read'], 10);
     assert.equal(s.attributes['llm.token_count.completion'], undefined);
   });
+
+  it('applyUsage writes supplied zero counts instead of dropping them', () => {
+    const span = trace.getTracer('t').startSpan('s');
+    applyUsage(span, { input: 0, output: 0 });
+    span.end();
+    const [s] = exporter.getFinishedSpans();
+    assert.equal(s.attributes['llm.token_count.prompt'], 0);
+    assert.equal(s.attributes['llm.token_count.completion'], 0);
+    assert.equal(s.attributes['llm.token_count.total'], 0);
+    assert.equal(s.attributes['llm.token_count.prompt_details.cache_read'], undefined);
+    assert.equal(s.attributes['llm.token_count.prompt_details.cache_write'], undefined);
+  });
+
+  it('applyUsage writes supplied zero cache counts', () => {
+    const span = trace.getTracer('t').startSpan('s');
+    applyUsage(span, { cacheRead: 0, cacheWrite: 0 });
+    span.end();
+    const [s] = exporter.getFinishedSpans();
+    assert.equal(s.attributes['llm.token_count.prompt'], 0);
+    assert.equal(s.attributes['llm.token_count.prompt_details.cache_read'], 0);
+    assert.equal(s.attributes['llm.token_count.prompt_details.cache_write'], 0);
+    assert.equal(s.attributes['llm.token_count.total'], 0);
+    assert.equal(s.attributes['llm.token_count.completion'], undefined);
+  });
+
+  it('applyUsage writes no token counts for undefined fields', () => {
+    const span = trace.getTracer('t').startSpan('s');
+    applyUsage(span, { input: undefined, output: undefined });
+    span.end();
+    const [s] = exporter.getFinishedSpans();
+    const counts = Object.keys(s.attributes).filter((k) => k.startsWith('llm.token_count.'));
+    assert.deepEqual(counts, []);
+  });
 });
 
 describe('startSpan() trace-id forcing', () => {
