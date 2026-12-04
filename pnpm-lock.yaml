@@ -16,6 +16,8 @@ overrides:
   body-parser@>=2.0.0 <2.4.0: ^2.4.0
   brace-expansion@>=1.0.0 <1.1.21: ^1.1.21
   brace-expansion@>=5.0.0 <5.0.12: ^5.0.12
+  cross-spawn@>=7.0.0 <7.1.0: ^7.1.0
+  minimatch@>=7.4.0 <11.0.8: ^11.0.8
   fast-uri@>=3.0.0 <3.1.9: ^3.1.9
   glob@>=13.0.5 <=14.0.5: ^14.0.6
   hono@>=4.0.0 <4.13.16: ^4.13.16
@@ -30,7 +32,7 @@ overrides:
   undici@>=6.0.0 <6.29.1: ^6.29.1
   undici@>=8.0.0 <8.12.2: ^8.12.2
   uuid@>=11.0.0 <11.1.1: ^11.1.1
-  ws@>=8.0.0 <8.21.0: ^8.21.0
+  ws@>=8.0.0 <8.23.0: ^8.23.0
   zod@>=4.0.0 <4.6.6: ^4.6.6
   '@langchain/core>zod': 3.25.76
   '@ai-sdk/provider-utils-v5': npm:@ai-sdk/provider-utils@^3.0.28
@@ -1460,8 +1462,8 @@ packages:
     resolution: {integrity: sha512-ixNtAJndqh173VQ4KodSdJEI6nuioBWI0V1ITNKhZZsO0pEMoDxz539T4FTTbSZ/xIOSuDnzxLVRqBVSvPNE2g==}
     engines: {node: '>=18.0'}
 
-  cross-spawn@7.0.6:
-    resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
+  cross-spawn@7.1.2:
+    resolution: {integrity: sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg==}
     engines: {node: '>= 8'}
 
   data-uri-to-buffer@4.0.1:
@@ -2008,7 +2010,7 @@ packages:
       '@opentelemetry/exporter-trace-otlp-proto': '*'
       '@opentelemetry/sdk-trace-base': '*'
       openai: '*'
-      ws: ^8.21.0
+      ws: ^8.23.0
     peerDependenciesMeta:
       '@opentelemetry/api':
         optional: true
@@ -2212,10 +2214,6 @@ packages:
     resolution: {integrity: sha512-VP79XUPxV2CigYP3jWwAUFSku2aKqBH7uTAapFWCBqutsbmDo96KY5o8uh6U+/YSIn5OxJnXp73beVkpqMIGhA==}
     engines: {node: '>=18'}
 
-  minimatch@10.2.5:
-    resolution: {integrity: sha512-MULkVLfKGYDFYejP07QOurDLLQpcjk7Fw+7jXS2R2czRQzR56yHRveU5NDJEOviH+hETZKSkIk5c+T23GjFUMg==}
-    engines: {node: 18 || 20 || >=22}
-
   minimatch@11.0.10:
     resolution: {integrity: sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==}
     engines: {node: 20 || >=22}
@@ -2293,7 +2291,7 @@ packages:
     resolution: {integrity: sha512-zd23dbWTjiJ6sSAX6s0HrCZi41JwTA1bQVs0wLQPZ2/5o2gxOJA5wh7yOAUgwYybfhDXyhwlpeQf7Mlgx8EOCA==}
     hasBin: true
     peerDependencies:
-      ws: ^8.21.0
+      ws: ^8.23.0
       zod: ^4.6.6
     peerDependenciesMeta:
       ws:
@@ -2305,7 +2303,7 @@ packages:
     resolution: {integrity: sha512-xAYN1W3YsDXJWA5F277135YfkEk6H7D3D6vWwRhJ3OEkzRgcyK8z/P5P9Gyi/wB4N8kK9kM5ZjprfvyHagKmpw==}
     hasBin: true
     peerDependencies:
-      ws: ^8.21.0
+      ws: ^8.23.0
       zod: ^4.6.6
     peerDependenciesMeta:
       ws:
@@ -2313,8 +2311,8 @@ packages:
       zod:
         optional: true
 
-  openai@7.68.0:
-    resolution: {integrity: sha512-39mz1phfi3O0VplxCnHXHnW7BE+yhcveF7RsLEn9s5zEXdhoknrxd56xErTNVj7NbBsuzPIM1YYCUY6zj+a8OQ==}
+  openai@7.69.0:
+    resolution: {integrity: sha512-zFuA6A69+xt/V+y2GKjDjT8hIX4Rtlem+uWvVoQQnbaUwOpWqh8dVwzF+P15ca4uG7mo73jCiSMkWEx1c2lYsg==}
     engines: {node: '>=22.0.0'}
     peerDependencies:
       '@aws-sdk/credential-provider-node': '>=3.972.0 <4'
@@ -2322,7 +2320,7 @@ packages:
       '@smithy/signature-v4': '>=5.4.0 <6'
       google-auth-library: '>=9.15.1 <12'
       undici: ^6.29.1
-      ws: ^8.21.0
+      ws: ^8.23.0
       zod: ^4.6.6
     peerDependenciesMeta:
       '@aws-sdk/credential-provider-node':
@@ -2796,18 +2794,6 @@ packages:
 
   wrappy@1.0.2:
     resolution: {integrity: sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ==}
-
-  ws@8.21.3:
-    resolution: {integrity: sha512-201TZ/kPWxoPr/OKWjquZR1SWKXcvxdH+e1xrx89b3YbmzLMFCLfnaG1HFIgWzJOEWZ7MvpK++odZufgYR50Rw==}
-    engines: {node: '>=10.0.0'}
-    peerDependencies:
-      bufferutil: ^4.0.1
-      utf-8-validate: '>=5.0.2'
-    peerDependenciesMeta:
-      bufferutil:
-        optional: true
-      utf-8-validate:
-        optional: true
 
   ws@8.23.1:
     resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
@@ -3322,14 +3308,14 @@ snapshots:
       '@earendil-works/pi-tui': 0.80.6
       '@silvia-odwyer/photon-node': 0.3.4
       chalk: 5.6.2
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       diff: 8.0.4
       glob: 14.0.7
       highlight.js: 10.7.3
       hosted-git-info: 9.0.3
       ignore: 7.0.5
       jiti: 2.7.0
-      minimatch: 10.2.5
+      minimatch: 11.0.10
       proper-lockfile: 4.1.2
       semver: 7.8.0
       typebox: 1.1.38
@@ -3479,7 +3465,7 @@ snapshots:
       google-auth-library: 10.9.0
       p-retry: 4.6.2
       protobufjs: 7.6.6
-      ws: 8.21.3
+      ws: 8.23.1
     optionalDependencies:
       '@modelcontextprotocol/sdk': 1.32.1(@cfworker/json-schema@4.1.1)(zod@4.6.7)
     transitivePeerDependencies:
@@ -3621,7 +3607,7 @@ snapshots:
       picomatch: 4.0.4
       posthog-node: 5.55.1
       re2js: 2.9.1
-      ws: 8.21.3
+      ws: 8.23.1
       xxhash-wasm: 1.1.0
       zod: 4.6.7
     transitivePeerDependencies:
@@ -3658,7 +3644,7 @@ snapshots:
   '@mistralai/mistralai@2.2.6(@opentelemetry/api@1.9.0)':
     dependencies:
       '@opentelemetry/semantic-conventions': 1.40.0
-      ws: 8.21.3
+      ws: 8.23.1
       zod: 4.6.7
       zod-to-json-schema: 3.25.2(zod@4.6.7)
     optionalDependencies:
@@ -3670,7 +3656,7 @@ snapshots:
   '@modelcontextprotocol/client@2.4.0':
     dependencies:
       '@modelcontextprotocol/core': 2.4.0
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       eventsource: 3.0.7
       eventsource-parser: 3.1.1
       jose: 6.2.15
@@ -3690,7 +3676,7 @@ snapshots:
       ajv-formats: 3.0.1(ajv@8.18.0)
       content-type: 1.0.5
       cors: 2.8.6
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       eventsource: 3.0.7
       eventsource-parser: 3.1.1
       express: 5.2.1
@@ -3712,7 +3698,7 @@ snapshots:
     dependencies:
       '@standard-schema/spec': 1.1.0
       debug: 4.4.3
-      openai: 7.68.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
+      openai: 7.69.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
       tar: 7.5.22
     optionalDependencies:
       '@modelcontextprotocol/client': 2.4.0
@@ -3729,7 +3715,7 @@ snapshots:
   '@openai/agents-openai@0.22.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)':
     dependencies:
       '@openai/agents-core': 0.22.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
-      openai: 7.68.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
+      openai: 7.69.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
       zod: 4.6.7
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -3744,7 +3730,7 @@ snapshots:
     dependencies:
       '@openai/agents-core': 0.22.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
       '@types/ws': 8.18.2
-      openai: 7.68.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
+      openai: 7.69.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
       ws: 8.23.1
       zod: 4.6.7
     transitivePeerDependencies:
@@ -3762,7 +3748,7 @@ snapshots:
       '@openai/agents-core': 0.22.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
       '@openai/agents-openai': 0.22.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
       '@openai/agents-realtime': 0.22.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(zod@4.6.7)
-      openai: 7.68.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
+      openai: 7.69.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7)
       zod: 4.6.7
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -4098,7 +4084,7 @@ snapshots:
       '@typescript-eslint/types': 8.58.0
       '@typescript-eslint/visitor-keys': 8.58.0
       debug: 4.4.3
-      minimatch: 10.2.5
+      minimatch: 11.0.10
       semver: 7.7.4
       tinyglobby: 0.2.15
       ts-api-utils: 2.5.0(typescript@5.9.3)
@@ -4329,7 +4315,7 @@ snapshots:
 
   croner@10.0.1: {}
 
-  cross-spawn@7.0.6:
+  cross-spawn@7.1.2:
     dependencies:
       path-key: 3.1.1
       shebang-command: 2.0.0
@@ -4462,7 +4448,7 @@ snapshots:
       '@types/estree': 1.0.8
       ajv: 6.14.0
       chalk: 4.1.2
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       debug: 4.4.3
       escape-string-regexp: 4.0.0
       eslint-scope: 8.4.0
@@ -4526,7 +4512,7 @@ snapshots:
   execa@9.6.1:
     dependencies:
       '@sindresorhus/merge-streams': 4.0.0
-      cross-spawn: 7.0.6
+      cross-spawn: 7.1.2
       figures: 6.1.0
       get-stream: 9.0.1
       human-signals: 8.0.1
@@ -5321,10 +5307,6 @@ snapshots:
 
   mimic-function@5.0.1: {}
 
-  minimatch@10.2.5:
-    dependencies:
-      brace-expansion: 5.0.12
-
   minimatch@11.0.10:
     dependencies:
       '@isaacs/nonrecursive-glob-match': 1.1.0
@@ -5398,7 +5380,7 @@ snapshots:
       ws: 8.23.1
       zod: 4.6.7
 
-  openai@7.68.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7):
+  openai@7.69.0(@aws-sdk/credential-provider-node@3.972.66)(@smithy/signature-v4@5.6.3)(google-auth-library@10.9.0)(undici@6.29.1)(ws@8.23.1)(zod@4.6.7):
     optionalDependencies:
       '@aws-sdk/credential-provider-node': 3.972.66
       '@smithy/signature-v4': 5.6.3
@@ -5897,8 +5879,6 @@ snapshots:
 
   wrappy@1.0.2:
     optional: true
-
-  ws@8.21.3: {}
 
   ws@8.23.1: {}
 
