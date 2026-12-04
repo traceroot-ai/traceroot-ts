@@ -203,7 +203,8 @@ export interface InitializeOptions {
 }
 
 /** LLM token usage. Only `input`, `output`, `cacheRead`, `cacheWrite` and `total`
- *  become token counts, including when they are 0. traceroot doesn't store other keys. */
+ *  become token counts, including when they are 0. Other keys are sent in the
+ *  `traceroot.llm.usage` attribute, but traceroot doesn't store or price them. */
 export interface TokenUsage {
   /** Uncached prompt tokens. */
   input?: number;

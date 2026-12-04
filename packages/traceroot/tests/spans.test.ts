@@ -386,6 +386,26 @@ describe('branch coverage: getCurrentSpan + applyUsage edges', () => {
     assert.equal(s.attributes['llm.token_count.completion'], undefined);
   });
 
+  it('applyUsage writes no token counts for negative or NaN fields', () => {
+    const span = trace.getTracer('t').startSpan('s');
+    applyUsage(span, { input: -5, output: Number.NaN, total: -1 });
+    span.end();
+    const [s] = exporter.getFinishedSpans();
+    const counts = Object.keys(s.attributes).filter((k) => k.startsWith('llm.token_count.'));
+    assert.deepEqual(counts, []);
+  });
+
+  it('applyUsage leaves a negative field out of the prompt and total', () => {
+    const span = trace.getTracer('t').startSpan('s');
+    applyUsage(span, { input: -5, cacheRead: 10, output: 3 });
+    span.end();
+    const [s] = exporter.getFinishedSpans();
+    assert.equal(s.attributes['llm.token_count.prompt'], 10);
+    assert.equal(s.attributes['llm.token_count.prompt_details.cache_read'], 10);
+    assert.equal(s.attributes['llm.token_count.completion'], 3);
+    assert.equal(s.attributes['llm.token_count.total'], 13);
+  });
+
   it('applyUsage writes no token counts for undefined fields', () => {
     const span = trace.getTracer('t').startSpan('s');
     applyUsage(span, { input: undefined, output: undefined });
