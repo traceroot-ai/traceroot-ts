@@ -158,6 +158,16 @@ export async function discover(paths: string[]): Promise<Array<[string, Evaluati
 }
 
 // --- sampling / filtering ----------------------------------------------------
+function countSelectedCases(
+  data: Dataset | DatasetSnapshot | EvalCase[],
+  select?: (c: EvalCase) => boolean,
+): number {
+  const items: EvalCase[] =
+    data instanceof Dataset ? [...data] : isDatasetSnapshot(data) ? data.cases : data;
+  if (!select) return items.length;
+  return items.filter(select).length;
+}
+
 function caseIds(data: Dataset | DatasetSnapshot | EvalCase[]): string[] {
   if (data instanceof Dataset) return [...data].map((c) => c.id as string);
   if (isDatasetSnapshot(data)) return data.cases.map((c) => c.id as string);
@@ -572,8 +582,10 @@ async function runOne(
       ? (c: EvalCase) => (baseSelect ? baseSelect(c) : true) && chosen.has(c.id as string)
       : baseSelect;
 
-  const fullCount = caseIds(evaluation.dataset as Dataset | DatasetSnapshot | EvalCase[]).length;
-  const caseCount = chosen !== null ? chosen.size : fullCount;
+  const caseCount = countSelectedCases(
+    evaluation.dataset as Dataset | DatasetSnapshot | EvalCase[],
+    select,
+  );
   emitter.emit({
     type: 'evaluation_started',
     name: evaluation.name,
