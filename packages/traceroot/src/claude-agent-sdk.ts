@@ -724,6 +724,135 @@ function endInFlight(state: QueryState, status?: { code: SpanStatusCode; message
   state.toolUseToParent.clear();
 }
 
+type TracedQuery = {
+  iterator: AsyncIterator<ClaudeAgentSDKMessage>;
+  query: AsyncIterable<ClaudeAgentSDKMessage>;
+  finish: (status?: { code: SpanStatusCode; message?: string }, error?: unknown) => void;
+};
+
+function startTracedQuery(
+  original: NonNullable<ClaudeAgentSDKModule['query']>,
+  params: ClaudeAgentSDKQueryParams,
+  parentCtx: Context,
+  tracer: ReturnType<typeof trace.getTracer>,
+): TracedQuery {
+  const querySpan = tracer.startSpan(
+    QUERY_SPAN_NAME,
+    {
+      attributes: {
+        [OI_SPAN_KIND]: OI_SPAN_KIND_VALUE.AGENT,
+        ...(params.options?.model ? { [CLAUDE_AGENT_ATTRIBUTES.MODEL]: params.options.model } : {}),
+      },
+    },
+    parentCtx,
+  );
+  if (typeof params.prompt === 'string') querySpan.setAttribute(OI_INPUT_VALUE, params.prompt);
+
+  const state: QueryState = {
+    accumulatedOutputTokens: 0,
+    activeLLMSpansByParent: new Map(),
+    agentIdToToolUseId: new Map(),
+    currentMessageStartTime: new Date(),
+    ctx: trace.setSpan(parentCtx, querySpan),
+    params,
+    pendingAssistantMessages: [],
+    querySpan,
+    rawSubagentToolUseIdToToolUseId: new Map(),
+    subagents: new Map(),
+    toolUseToParent: new Map(),
+    tools: new Map(),
+    tracer,
+  };
+
+  const modifiedParams = {
+    ...params,
+    options: mergeHooks(params.options, createTracingHooks(state)),
+  };
+
+  let finished = false;
+  const finish = (
+    status: { code: SpanStatusCode; message?: string } = { code: SpanStatusCode.OK },
+    error?: unknown,
+  ): void => {
+    if (finished) return;
+    finished = true;
+    endInFlight(state, status);
+    if (error !== undefined) {
+      querySpan.recordException(error instanceof Error ? error : new Error(String(error)));
+    }
+    querySpan.setStatus(status);
+    querySpan.end();
+  };
+
+  let query: AsyncIterable<ClaudeAgentSDKMessage>;
+  let inner: AsyncIterator<ClaudeAgentSDKMessage>;
+  try {
+    query = original(modifiedParams);
+    inner = query[Symbol.asyncIterator]();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    finish({ code: SpanStatusCode.ERROR, message }, error);
+    throw error;
+  }
+
+  const iterator: AsyncIterator<ClaudeAgentSDKMessage> = {
+    async next() {
+      try {
+        const result = await context.with(state.ctx, () => inner.next());
+        if (!result.done) {
+          processMessage(state, result.value, params);
+        } else {
+          finish();
+        }
+        return result;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        finish({ code: SpanStatusCode.ERROR, message }, error);
+        throw error;
+      }
+    },
+    async return(value?: unknown) {
+      if (finished) return { done: true as const, value: undefined };
+      try {
+        const result = inner.return
+          ? await inner.return(value as ClaudeAgentSDKMessage)
+          : { done: true as const, value: undefined };
+        finish();
+        return result;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        finish({ code: SpanStatusCode.ERROR, message }, error);
+        throw error;
+      }
+    },
+    async throw(error?: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (finished) throw error;
+      try {
+        if (inner.throw) {
+          const result = await inner.throw(error);
+          finish({ code: SpanStatusCode.ERROR, message }, error);
+          return result;
+        }
+        finish({ code: SpanStatusCode.ERROR, message }, error);
+        throw error;
+      } catch (thrown) {
+        const thrownMessage = thrown instanceof Error ? thrown.message : String(thrown);
+        finish({ code: SpanStatusCode.ERROR, message: thrownMessage }, thrown);
+        throw thrown;
+      }
+    },
+  };
+
+  return { iterator, query, finish };
+}
+
+/**
+ * The SDK's `query()` returns a `Query`: an async generator that also carries
+ * control methods (`interrupt`, `setPermissionMode`, `setModel`, `close`, ...).
+ * The wrapper is traced as an iterator and forwards every other property to the
+ * real `Query`, so instrumenting a module never removes part of its API.
+ */
 function wrapQuery(
   original: NonNullable<ClaudeAgentSDKModule['query']>,
 ): NonNullable<ClaudeAgentSDKModule['query']> {
@@ -734,118 +863,56 @@ function wrapQuery(
   ): AsyncIterable<ClaudeAgentSDKMessage> {
     const parentCtx = context.active();
 
-    return {
+    // Started on first use (iteration or a control method), and only once:
+    // the real Query is a single stream, so every access shares one span.
+    let traced: TracedQuery | undefined;
+    const start = (): TracedQuery => {
+      traced ??= startTracedQuery(original, params, parentCtx, tracer);
+      return traced;
+    };
+
+    const wrapper = {
       [Symbol.asyncIterator]() {
-        const querySpan = tracer.startSpan(
-          QUERY_SPAN_NAME,
-          {
-            attributes: {
-              [OI_SPAN_KIND]: OI_SPAN_KIND_VALUE.AGENT,
-              ...(params.options?.model
-                ? { [CLAUDE_AGENT_ATTRIBUTES.MODEL]: params.options.model }
-                : {}),
-            },
-          },
-          parentCtx,
-        );
-        if (typeof params.prompt === 'string')
-          querySpan.setAttribute(OI_INPUT_VALUE, params.prompt);
-
-        const state: QueryState = {
-          accumulatedOutputTokens: 0,
-          activeLLMSpansByParent: new Map(),
-          agentIdToToolUseId: new Map(),
-          currentMessageStartTime: new Date(),
-          ctx: trace.setSpan(parentCtx, querySpan),
-          params,
-          pendingAssistantMessages: [],
-          querySpan,
-          rawSubagentToolUseIdToToolUseId: new Map(),
-          subagents: new Map(),
-          toolUseToParent: new Map(),
-          tools: new Map(),
-          tracer,
-        };
-
-        const modifiedParams = {
-          ...params,
-          options: mergeHooks(params.options, createTracingHooks(state)),
-        };
-
-        let finished = false;
-        const finish = (
-          status: { code: SpanStatusCode; message?: string } = { code: SpanStatusCode.OK },
-          error?: unknown,
-        ): void => {
-          if (finished) return;
-          finished = true;
-          endInFlight(state, status);
-          if (error !== undefined) {
-            querySpan.recordException(error instanceof Error ? error : new Error(String(error)));
-          }
-          querySpan.setStatus(status);
-          querySpan.end();
-        };
-
-        let inner: AsyncIterator<ClaudeAgentSDKMessage>;
-        try {
-          inner = original(modifiedParams)[Symbol.asyncIterator]();
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          finish({ code: SpanStatusCode.ERROR, message }, error);
-          throw error;
-        }
-
-        return {
-          async next() {
-            try {
-              const result = await context.with(state.ctx, () => inner.next());
-              if (!result.done) {
-                processMessage(state, result.value, params);
-              } else {
-                finish();
-              }
-              return result;
-            } catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-              finish({ code: SpanStatusCode.ERROR, message }, error);
-              throw error;
-            }
-          },
-          async return(value?: unknown) {
-            if (finished) return { done: true as const, value: undefined };
-            try {
-              const result = inner.return
-                ? await inner.return(value as ClaudeAgentSDKMessage)
-                : { done: true as const, value: undefined };
-              finish();
-              return result;
-            } catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-              finish({ code: SpanStatusCode.ERROR, message }, error);
-              throw error;
-            }
-          },
-          async throw(error?: unknown) {
-            const message = error instanceof Error ? error.message : String(error);
-            if (finished) throw error;
-            try {
-              if (inner.throw) {
-                const result = await inner.throw(error);
-                finish({ code: SpanStatusCode.ERROR, message }, error);
-                return result;
-              }
-              finish({ code: SpanStatusCode.ERROR, message }, error);
-              throw error;
-            } catch (thrown) {
-              const thrownMessage = thrown instanceof Error ? thrown.message : String(thrown);
-              finish({ code: SpanStatusCode.ERROR, message: thrownMessage }, thrown);
-              throw thrown;
-            }
-          },
-        };
+        return start().iterator;
+      },
+      next() {
+        return start().iterator.next();
+      },
+      return(value?: unknown) {
+        const iterator = start().iterator;
+        return iterator.return
+          ? iterator.return(value as ClaudeAgentSDKMessage)
+          : Promise.resolve({ done: true as const, value: undefined });
+      },
+      throw(error?: unknown) {
+        const iterator = start().iterator;
+        return iterator.throw ? iterator.throw(error) : Promise.reject(error);
       },
     };
+
+    return new Proxy(wrapper, {
+      get(target, prop, receiver) {
+        if (Reflect.has(target, prop)) return Reflect.get(target, prop, receiver);
+        const { query, finish } = start();
+        const value = Reflect.get(query as object, prop, query);
+        if (typeof value !== 'function') return value;
+        if (prop === 'close') {
+          // close() ends the stream without the iterator seeing it finish.
+          return (...args: unknown[]) => {
+            try {
+              return (value as (...a: unknown[]) => unknown).apply(query, args);
+            } finally {
+              finish();
+            }
+          };
+        }
+        return (value as (...a: unknown[]) => unknown).bind(query);
+      },
+      has(target, prop) {
+        if (Reflect.has(target, prop)) return true;
+        return traced ? Reflect.has(traced.query as object, prop) : false;
+      },
+    });
   };
 }
 

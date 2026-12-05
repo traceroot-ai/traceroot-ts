@@ -766,4 +766,66 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.equal(llmSpans[1].attributes['llm.token_count.prompt_details.cache_read'], 20);
     assert.equal(llmSpans[1].attributes['llm.token_count.prompt_details.cache_creation'], 30);
   });
+
+  it('keeps the Query control methods and binds them to the real Query', async () => {
+    const calls: string[] = [];
+    const sdk = {
+      query(_params: QueryParams) {
+        const stream = (async function* () {
+          yield { type: 'result', result: 'done', usage: { input_tokens: 1, output_tokens: 1 } };
+        })();
+        return Object.assign(stream, {
+          async setPermissionMode(this: unknown, mode: string) {
+            calls.push(`setPermissionMode:${mode}:${this === stream}`);
+          },
+          async interrupt(this: unknown) {
+            calls.push(`interrupt:${this === stream}`);
+          },
+          sessionLabel: 'real-query',
+        });
+      },
+    };
+
+    wireClaudeAgentSDKInstrumentation(sdk);
+
+    const q = sdk.query({ prompt: 'test prompt' });
+    await q.setPermissionMode('acceptEdits');
+    await q.interrupt();
+    assert.equal(q.sessionLabel, 'real-query');
+    for await (const _message of q) {
+      // Exhaust the stream.
+    }
+
+    assert.deepEqual(calls, ['setPermissionMode:acceptEdits:true', 'interrupt:true']);
+    const querySpans = exporter.getFinishedSpans().filter((s) => s.name === 'ClaudeAgent.query');
+    assert.equal(querySpans.length, 1);
+    assert.equal(querySpans[0].status.code, 1);
+  });
+
+  it('ends the query span when the Query is closed without being exhausted', async () => {
+    let closed = false;
+    const sdk = {
+      query(_params: QueryParams) {
+        const stream = (async function* () {
+          yield { type: 'system', subtype: 'init', session_id: 'session-1' };
+          await sleep(1_000);
+        })();
+        return Object.assign(stream, {
+          close() {
+            closed = true;
+          },
+        });
+      },
+    };
+
+    wireClaudeAgentSDKInstrumentation(sdk);
+
+    const q = sdk.query({ prompt: 'test prompt' });
+    await q.next();
+    q.close();
+
+    assert.equal(closed, true);
+    const querySpans = exporter.getFinishedSpans().filter((s) => s.name === 'ClaudeAgent.query');
+    assert.equal(querySpans.length, 1);
+  });
 });
