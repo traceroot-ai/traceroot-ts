@@ -96,6 +96,10 @@ export interface EvaluateOptions {
    *  run is closing, leaves the run's status as the close asked for it: the close gets
    *  {@link CANCEL_SAVE_MS} from the signal, and one not acknowledged by then is left the same way. */
   signal?: AbortSignal;
+  /** Internal hook the runner aborts on a repeated signal, after `signal`: save the run now. It
+   *  stops waiting for the cases still running at once, keeping a result already sent as above,
+   *  and closing the run gets at most {@link SAVE_NOW_CLOSE_MS} from then. */
+  saveNow?: AbortSignal;
 }
 
 interface RunIdentity {
@@ -135,6 +139,13 @@ export const CANCEL_DRAIN_MS = 5_000;
  * are for writing the files, flushing spans and exiting.
  */
 export const CANCEL_SAVE_MS = 8_000;
+
+/**
+ * How long closing a run may still take once a repeated signal says to save it now (see
+ * EvaluateOptions.saveNow). traceroot-cli kills the runner 2 s after a second Ctrl+C: the rest is
+ * for writing the run file and cases file.
+ */
+export const SAVE_NOW_CLOSE_MS = 1_000;
 
 /** What a run shares with its cases about a cancellation's drain (see CANCEL_DRAIN_MS). */
 interface Drain {
@@ -270,27 +281,39 @@ async function runBounded<T>(
 }
 
 /**
- * `work` once it settles, or null if `signal` aborts and `work` is still pending `drainMs` later.
- * `work` keeps running after a null; racing it leaves a handler on it, so a later rejection is
- * not unhandled.
+ * `work` once it settles, or null if `signal` aborts and `work` is still pending `drainMs` later,
+ * or `saveNowMs` after `saveNow` aborts too, if that is sooner. `work` keeps running after a null;
+ * racing it leaves a handler on it, so a later rejection is not unhandled.
  */
 function drainOnAbort<T>(
   work: Promise<T>,
   signal: AbortSignal | undefined,
   drainMs: number,
+  saveNow?: AbortSignal,
+  saveNowMs = 0,
 ): Promise<T | null> {
   if (signal === undefined) return work;
   let drain!: (value: null) => void;
   const drained = new Promise<null>((resolve) => (drain = resolve));
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const drainIn = (ms: number): void => {
+    timers.push(setTimeout(() => drain(null), ms));
+  };
   const onAbort = (): void => {
-    timer = setTimeout(() => drain(null), drainMs);
+    drainIn(drainMs);
+    if (saveNow?.aborted) drainIn(saveNowMs);
+  };
+  // saveNow counts only once signal has aborted too.
+  const onSaveNow = (): void => {
+    if (signal.aborted) drainIn(saveNowMs);
   };
   if (signal.aborted) onAbort();
   else signal.addEventListener('abort', onAbort, { once: true });
+  if (saveNow?.aborted === false) saveNow.addEventListener('abort', onSaveNow, { once: true });
   return Promise.race([work, drained]).finally(() => {
-    clearTimeout(timer);
+    timers.forEach(clearTimeout);
     signal.removeEventListener('abort', onAbort);
+    saveNow?.removeEventListener('abort', onSaveNow);
   });
 }
 
@@ -397,8 +420,9 @@ function abortClock(signal: AbortSignal | undefined): {
 }
 
 /**
- * Close a cancelled run within `ms`. The transport is told the bound, and the run stops waiting
- * once it is up whether the transport keeps to it or not. Throws if the close isn't acknowledged.
+ * Close a cancelled run within `ms`, and within {@link SAVE_NOW_CLOSE_MS} of `saveNow` aborting if
+ * that is sooner. The transport is told the bound, and the run stops waiting once it is up whether
+ * the transport keeps to it or not. Throws if the close isn't acknowledged.
  */
 async function closeWithin(
   transport: EvalTransport,
@@ -406,21 +430,32 @@ async function closeWithin(
   status: string | null,
   emitted: Record<string, string[]>,
   ms: number,
+  saveNow?: AbortSignal,
 ): Promise<UploadState> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const startedAt = performance.now();
+  const bound = saveNow?.aborted ? Math.min(ms, SAVE_NOW_CLOSE_MS) : ms;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  let expire!: () => void;
   const expired = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`closing the run was not acknowledged within ${Math.round(ms)} ms`)),
-      ms,
-    );
+    expire = () => {
+      const waited = Math.round(performance.now() - startedAt);
+      reject(new Error(`closing the run was not acknowledged within ${waited} ms`));
+    };
   });
+  timers.push(setTimeout(expire, bound));
+  // A repeated signal while the close waits leaves it SAVE_NOW_CLOSE_MS from then.
+  const onSaveNow = (): void => {
+    timers.push(setTimeout(expire, SAVE_NOW_CLOSE_MS));
+  };
+  saveNow?.addEventListener('abort', onSaveNow, { once: true });
   try {
     return await Promise.race([
-      transport.finishRun(run, status, emitted, { timeoutMs: ms }),
+      transport.finishRun(run, status, emitted, { timeoutMs: bound }),
       expired,
     ]);
   } finally {
-    clearTimeout(timer);
+    timers.forEach(clearTimeout);
+    saveNow?.removeEventListener('abort', onSaveNow);
   }
 }
 
@@ -946,7 +981,8 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     const work = local
       ? context.with(suppressTracing(context.active()), () => runAsEval(true, runCases))
       : runAsEval(false, runCases);
-    const raw = await drainOnAbort(work, options.signal, CANCEL_DRAIN_MS);
+    // A repeated signal (saveNow) ends the drain at once.
+    const raw = await drainOnAbort(work, options.signal, CANCEL_DRAIN_MS, options.saveNow);
     if (raw === null) {
       // Cancelled, and a case was still running when the drain ran out. The cases that completed
       // reached the caller through onCaseComplete; Python leaves a cancelled in-flight case out
@@ -1008,10 +1044,16 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
       // whatever TraceRoot does. Any other run's close is unbounded beyond the transport's own
       // until a signal arrives while it waits: the run then stops waiting once what is left of
       // CANCEL_SAVE_MS runs out (null), and is saved whatever the close does, with the status its
-      // close asked for.
+      // close asked for. A repeated signal (saveNow) leaves either close SAVE_NOW_CLOSE_MS at most.
       const closed = await (cancelled
-        ? closeWithin(active, run, status, emitted, saveTimeLeft)
-        : drainOnAbort(active.finishRun(run, status, emitted), options.signal, saveTimeLeft));
+        ? closeWithin(active, run, status, emitted, saveTimeLeft, options.saveNow)
+        : drainOnAbort(
+            active.finishRun(run, status, emitted),
+            options.signal,
+            saveTimeLeft,
+            options.saveNow,
+            SAVE_NOW_CLOSE_MS,
+          ));
       uploadState =
         closed === null
           ? unconfirmedClose()

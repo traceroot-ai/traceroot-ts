@@ -10,7 +10,12 @@ import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 
 import { Dataset, EvalCompletionError, FakeTransport, evaluate } from '../src/eval';
-import { CANCEL_DRAIN_MS, CANCEL_SAVE_MS, CancelledError } from '../src/eval/engine';
+import {
+  CANCEL_DRAIN_MS,
+  CANCEL_SAVE_MS,
+  CancelledError,
+  SAVE_NOW_CLOSE_MS,
+} from '../src/eval/engine';
 import type { EvalCase, EvalItemResult, RunHandle, UploadState } from '../src/eval';
 import type { ScorerContext } from '../src/eval';
 
@@ -632,4 +637,178 @@ describe('a cancelled run does not start a case it was finalized without', () =>
       }
     },
   );
+});
+
+describe('a repeated signal saves a cancelled run now', () => {
+  // traceroot-cli kills the runner 2 s after a second Ctrl+C. The runner aborts saveNow on a
+  // repeated signal, so the run stops waiting for its cases at once and its close gets at most
+  // SAVE_NOW_CLOSE_MS.
+
+  /** Takes the request closing the run, records the bound it was offered, and never answers. */
+  class SilentClose extends FakeTransport {
+    offered: number | undefined;
+    closing: () => void = () => {};
+    finishRun(
+      _run: RunHandle,
+      _status?: string | null,
+      _emitted?: Record<string, string[]> | null,
+      options?: { timeoutMs?: number },
+    ): Promise<UploadState> {
+      this.offered = options?.timeoutMs;
+      this.closing();
+      return new Promise<UploadState>(() => {});
+    }
+  }
+
+  it(
+    'stops waiting for a stalled case at once and gives the close SAVE_NOW_CLOSE_MS',
+    { timeout: 20_000 },
+    async () => {
+      const t = new SilentClose();
+      const controller = new AbortController();
+      const saveNow = new AbortController();
+      const completed: string[] = [];
+      const task = async (input: unknown) => {
+        if (input === 'stalled') await new Promise(() => {});
+        return input;
+      };
+      const data = new Dataset('d');
+      for (const id of ['a', 'b', 'c', 'stalled']) data.add(id, { id, expected: id });
+
+      let savedNowAt = 0;
+      const err = await evaluate({
+        name: 'r',
+        dataset: data,
+        task,
+        scorers: [ok],
+        transport: t,
+        maxConcurrency: 4,
+        signal: controller.signal,
+        saveNow: saveNow.signal,
+        onCaseComplete: (item) => {
+          completed.push(item.caseId);
+          if (completed.length === 3) {
+            controller.abort();
+            setTimeout(() => {
+              savedNowAt = performance.now();
+              saveNow.abort();
+            }, 200);
+          }
+        },
+      }).then(
+        () => null,
+        (e) => e,
+      );
+      const waited = performance.now() - savedNowAt;
+
+      assert.ok(err instanceof CancelledError, `expected CancelledError, got ${String(err)}`);
+      assert.deepEqual([...completed].sort(), ['a', 'b', 'c']);
+      assert.equal(err.uploadState?.closeConfirmed, false);
+      assert.ok(err.completionError instanceof Error);
+      assert.equal(t.offered, SAVE_NOW_CLOSE_MS);
+      assert.ok(waited >= SAVE_NOW_CLOSE_MS - 50, `finalized after ${waited} ms, before the bound`);
+      assert.ok(waited < SAVE_NOW_CLOSE_MS + 500, `finalized after ${waited} ms`);
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+      assert.equal(getEventListeners(saveNow.signal, 'abort').length, 0);
+    },
+  );
+
+  it(
+    'cuts a close already waiting to SAVE_NOW_CLOSE_MS from the repeated signal',
+    { timeout: 20_000 },
+    async () => {
+      const t = new SilentClose();
+      const controller = new AbortController();
+      const saveNow = new AbortController();
+      let savedNowAt = 0;
+      // Cancelled once its cases are done, so the close is offered the whole save budget; the
+      // repeated signal arrives 300 ms into it.
+      t.closing = () =>
+        setTimeout(() => {
+          savedNowAt = performance.now();
+          saveNow.abort();
+        }, 300);
+      const err = await evaluate({
+        name: 'r',
+        dataset: ds(3),
+        task: echo,
+        scorers: [ok],
+        transport: t,
+        signal: controller.signal,
+        saveNow: saveNow.signal,
+        onCaseComplete: () => controller.abort(),
+      }).then(
+        () => null,
+        (e) => e,
+      );
+      const waited = performance.now() - savedNowAt;
+
+      assert.ok(err instanceof CancelledError, `expected CancelledError, got ${String(err)}`);
+      assert.equal(err.uploadState?.closeConfirmed, false);
+      assert.ok(t.offered !== undefined && t.offered > CANCEL_SAVE_MS - 500, `${t.offered} ms`);
+      assert.ok(waited >= SAVE_NOW_CLOSE_MS - 50, `finalized after ${waited} ms, before the bound`);
+      assert.ok(waited < SAVE_NOW_CLOSE_MS + 500, `finalized after ${waited} ms`);
+      assert.equal(getEventListeners(saveNow.signal, 'abort').length, 0);
+    },
+  );
+
+  it(
+    'cuts the close of a run whose cases were done to SAVE_NOW_CLOSE_MS, and keeps it completed',
+    { timeout: 20_000 },
+    async () => {
+      const t = new SilentClose();
+      const controller = new AbortController();
+      const saveNow = new AbortController();
+      let savedNowAt = 0;
+      // The first signal arrives 100 ms into the close, the repeated one 200 ms after that.
+      t.closing = () => {
+        setTimeout(() => controller.abort(), 100);
+        setTimeout(() => {
+          savedNowAt = performance.now();
+          saveNow.abort();
+        }, 300);
+      };
+      const run = await evaluate({
+        name: 'r',
+        dataset: ds(3),
+        task: echo,
+        scorers: [ok],
+        transport: t,
+        signal: controller.signal,
+        saveNow: saveNow.signal,
+      });
+      const waited = performance.now() - savedNowAt;
+
+      assert.deepEqual(run.itemResults.map((r) => r.caseId).sort(), ['c0', 'c1', 'c2']);
+      assert.equal(run.uploadState.closeConfirmed, false);
+      assert.ok(waited >= SAVE_NOW_CLOSE_MS - 50, `finalized after ${waited} ms, before the bound`);
+      assert.ok(waited < SAVE_NOW_CLOSE_MS + 500, `finalized after ${waited} ms`);
+      assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+      assert.equal(getEventListeners(saveNow.signal, 'abort').length, 0);
+    },
+  );
+
+  it('changes nothing while the run has not been cancelled', async () => {
+    const t = new FakeTransport();
+    const controller = new AbortController();
+    const saveNow = new AbortController();
+    saveNow.abort();
+    const run = await evaluate({
+      name: 'r',
+      dataset: ds(3),
+      task: async (x: unknown) => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return x;
+      },
+      scorers: [ok],
+      transport: t,
+      signal: controller.signal,
+      saveNow: saveNow.signal,
+    });
+
+    assert.deepEqual(run.itemResults.map((r) => r.caseId).sort(), ['c0', 'c1', 'c2']);
+    // The close asked for the status the run derives, as with no signal at all.
+    assert.equal(t.lastFinishStatus, null);
+    assert.equal(run.uploadState.closeConfirmed, true);
+  });
 });

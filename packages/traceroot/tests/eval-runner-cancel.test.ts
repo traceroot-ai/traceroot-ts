@@ -18,6 +18,8 @@ const RUNNER = join(__dirname, '..', 'src', 'eval', 'runner.ts');
 const TSX = pathToFileURL(require.resolve('tsx')).href;
 const SDK = join(__dirname, '..', 'src', 'eval').replace(/\\/g, '/');
 const GRACE_MS = 10_000;
+// After a second Ctrl+C, traceroot-cli sends SIGTERM to the group and SIGKILL this long after.
+const KILL_AFTER_SECOND_MS = 2_000;
 
 // 'stalled' waits a minute for a reply, as a stream that sent one chunk and went silent does.
 const STALLED_SRC = `
@@ -120,6 +122,26 @@ async function interrupt(runner: Runner, sig: NodeJS.Signals = 'SIGINT') {
   const exit = await Promise.race([runner.exited, sleep(GRACE_MS).then(() => null)]);
   if (exit === null) process.kill(-runner.child.pid!, 'SIGKILL');
   return { killed: exit === null, ...(await runner.exited) };
+}
+
+/**
+ * `first` to the group, then `second` `gapMs` later, as traceroot-cli does on a second Ctrl+C (it
+ * sends SIGTERM), then SIGKILL if the runner outlives the 2 s the CLI gives it after that.
+ */
+async function interruptTwice(
+  runner: Runner,
+  first: NodeJS.Signals,
+  second: NodeJS.Signals,
+  gapMs: number,
+) {
+  process.kill(-runner.child.pid!, first);
+  const early = await Promise.race([runner.exited, sleep(gapMs).then(() => null)]);
+  assert.equal(early, null, `the runner exited before the second signal:\n${runner.output()}`);
+  const secondAt = Date.now();
+  process.kill(-runner.child.pid!, second);
+  const exit = await Promise.race([runner.exited, sleep(KILL_AFTER_SECOND_MS).then(() => null)]);
+  if (exit === null) process.kill(-runner.child.pid!, 'SIGKILL');
+  return { secondAt, killed: exit === null, ...(await runner.exited) };
 }
 
 function stop(runner: Runner): void {
@@ -523,4 +545,136 @@ describe('SIGTERM or SIGHUP once the run has started closing', () => {
       },
     );
   }
+});
+
+describe('A second signal saves the run now', () => {
+  // The runner prints nothing while it drains a cancelled run, so a second Ctrl+C is likely, and
+  // traceroot-cli then kills the runner within 2 s. The runner must have saved the run by then.
+  for (const second of ['SIGINT', 'SIGTERM'] as const) {
+    it(
+      `SIGINT then ${second} 1 s later, with a case stalled, saves the completed cases in time`,
+      { timeout: 60_000 },
+      async () => {
+        const runner = startRunner(STALLED_SRC, {
+          TRACEROOT_ENABLED: 'false',
+          TRACEROOT_EVAL_OPTIONS: '{}',
+        });
+        try {
+          await waitUntil(
+            runner,
+            (events) =>
+              events.filter((e) => e.type === 'case_completed').length === 3 &&
+              events.some((e) => e.type === 'case_started' && e.case_id === 'stalled'),
+          );
+
+          const { secondAt, killed, code, signal } = await interruptTwice(
+            runner,
+            'SIGINT',
+            second,
+            1_000,
+          );
+          assert.equal(killed, false, `the runner was still running 2 s after ${second}`);
+          assert.deepEqual({ code, signal }, { code: 130, signal: null }, runner.output());
+
+          const { completed, last, run, runIds, caseIds, writtenAt } = saved(runner);
+          const after = writtenAt - secondAt;
+          assert.ok(after < KILL_AFTER_SECOND_MS, `saved ${after} ms after the second signal`);
+          assert.deepEqual(last, { type: 'suite_completed', evaluations: 1, cancelled: true });
+          assert.equal(completed.status, 'incomplete');
+          assert.equal(run.status, 'incomplete');
+          assert.deepEqual(runIds, ['a', 'b', 'c']);
+          assert.deepEqual(caseIds, ['a', 'b', 'c']);
+        } finally {
+          stop(runner);
+        }
+      },
+    );
+  }
+
+  it(
+    'keeps a result TraceRoot had not acknowledged as unconfirmed, and saves in time when the close never answers',
+    { timeout: 60_000 },
+    async () => {
+      // TraceRoot holds its reply to 'slow' for a minute and never answers the close.
+      const host = await fakeTraceRoot({ heldCase: 'slow', holdMs: 60_000, silentClose: true });
+      const runner = startRunner(UPLOADED_SRC, {
+        TRACEROOT_API_KEY: 'tr-test-key',
+        TRACEROOT_HOST_URL: host.url,
+        TRACEROOT_ENABLED: 'true',
+        TRACEROOT_EVAL_OPTIONS: JSON.stringify({ reporting: true }),
+      });
+      try {
+        await host.heldArrived;
+        await waitUntil(
+          runner,
+          (events) => events.filter((e) => e.type === 'case_completed').length === 3,
+        );
+
+        const { secondAt, killed, code, signal } = await interruptTwice(
+          runner,
+          'SIGINT',
+          'SIGTERM',
+          1_000,
+        );
+        assert.equal(killed, false, 'the runner was still running 2 s after SIGTERM');
+        assert.deepEqual({ code, signal }, { code: 130, signal: null }, runner.output());
+
+        const { completed, last, run, runIds, caseIds, writtenAt } = saved(runner);
+        const after = writtenAt - secondAt;
+        assert.ok(after < KILL_AFTER_SECOND_MS, `saved ${after} ms after the second signal`);
+        assert.deepEqual(last, { type: 'suite_completed', evaluations: 1, cancelled: true });
+        assert.equal(completed.status, 'incomplete');
+        assert.equal(run.status, 'incomplete');
+        assert.deepEqual(runIds, ['a', 'b', 'c', 'slow']);
+        assert.deepEqual(caseIds, ['a', 'b', 'c', 'slow']);
+        assert.equal(run.upload.unconfirmed_result_count, 1);
+        assert.equal(run.upload.failed_result_count, 0);
+        assert.equal(run.upload.close_confirmed, false);
+        // TraceRoot got the request closing the run as incomplete; it just never answered.
+        assert.equal(host.completedAs(), 'incomplete');
+      } finally {
+        stop(runner);
+        host.close();
+      }
+    },
+  );
+
+  it(
+    'cuts a close already under way to save the run in time, keeping it completed',
+    { timeout: 60_000 },
+    async () => {
+      // Every case completes at once, and TraceRoot never answers the request closing the run.
+      const host = await fakeTraceRoot({ silentClose: true });
+      const runner = startRunner(UPLOADED_SRC, {
+        TRACEROOT_API_KEY: 'tr-test-key',
+        TRACEROOT_HOST_URL: host.url,
+        TRACEROOT_ENABLED: 'true',
+        TRACEROOT_EVAL_OPTIONS: JSON.stringify({ reporting: true }),
+      });
+      try {
+        await host.closeArrived;
+
+        const { secondAt, killed, code, signal } = await interruptTwice(
+          runner,
+          'SIGINT',
+          'SIGTERM',
+          1_000,
+        );
+        assert.equal(killed, false, 'the runner was still running 2 s after SIGTERM');
+        assert.deepEqual({ code, signal }, { code: 130, signal: null }, runner.output());
+
+        const { completed, run, runIds, writtenAt } = saved(runner);
+        const after = writtenAt - secondAt;
+        assert.ok(after < KILL_AFTER_SECOND_MS, `saved ${after} ms after the second signal`);
+        assert.equal(host.completedAs(), 'completed');
+        assert.equal(completed.status, 'completed');
+        assert.equal(run.status, 'completed');
+        assert.deepEqual(runIds, ['a', 'b', 'c', 'slow']);
+        assert.equal(run.upload.close_confirmed, false);
+      } finally {
+        stop(runner);
+        host.close();
+      }
+    },
+  );
 });

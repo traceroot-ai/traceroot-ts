@@ -498,6 +498,7 @@ export async function runSuite(
   options: RunnerOptions,
   emitter: Emitter,
   signal?: AbortSignal,
+  saveNow?: AbortSignal,
 ): Promise<boolean> {
   const reporting = Boolean(options.reporting);
   if (!reporting) enforceLocalOnly();
@@ -535,7 +536,7 @@ export async function runSuite(
   let cancelled = false;
   for (const [, evaluation] of discovered) {
     try {
-      await runOne(evaluation, options, emitter, signal);
+      await runOne(evaluation, options, emitter, signal, saveNow);
       completed += 1;
       // A signal that arrived once this evaluation's cases were done left it completed, but it
       // still ends the suite.
@@ -561,6 +562,7 @@ async function runOne(
   options: RunnerOptions,
   emitter: Emitter,
   signal?: AbortSignal,
+  saveNow?: AbortSignal,
 ): Promise<void> {
   const first = options.first;
   const sample = options.sample;
@@ -621,6 +623,7 @@ async function runOne(
     onCaseStart: isolated('onCaseStart', onCaseStart),
     onCaseComplete: isolated('onCaseComplete', onCaseComplete),
     signal,
+    saveNow,
   };
   const reporting = Boolean(options.reporting);
   if (!reporting) {
@@ -766,9 +769,13 @@ export async function main(argv?: string[]): Promise<number> {
   let signalled = false;
   // Abort the active run on any of CANCEL_SIGNALS so it stops promptly and finalizes a partial
   // artifact, instead of running every remaining case and reporting a misleading "completed" or
-  // dying with nothing saved. A repeated signal changes nothing.
+  // dying with nothing saved. A repeated signal means save now: traceroot-cli kills the runner 2 s
+  // after a second Ctrl+C, so the run stops waiting for its cases and gives its close at most
+  // SAVE_NOW_CLOSE_MS (see EvaluateOptions.saveNow).
   const controller = new AbortController();
+  const saveNow = new AbortController();
   const cancel = (): void => {
+    if (signalled) saveNow.abort();
     signalled = true;
     controller.abort();
   };
@@ -779,7 +786,7 @@ export async function main(argv?: string[]): Promise<number> {
     // Parse options inside the error boundary so malformed TRACEROOT_EVAL_OPTIONS surfaces as a
     // `fatal` NDJSON event instead of escaping the harness with an unhandled throw.
     const options = loadOptions();
-    const cancelled = await runSuite(paths, options, emitter, controller.signal);
+    const cancelled = await runSuite(paths, options, emitter, controller.signal, saveNow.signal);
     if (cancelled || signalled) return 130;
   } catch (exc) {
     emitter.emit({ type: 'fatal', kind: 'harness_error', message: fmt(exc) });
