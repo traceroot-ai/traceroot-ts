@@ -478,6 +478,7 @@ export function writeArtifacts(
       dashboard_url: result.uploadState.dashboardUrl,
       failed_result_count: result.uploadState.failedResultCount ?? 0,
       unconfirmed_result_count: result.uploadState.unconfirmedResultCount ?? 0,
+      close_confirmed: result.uploadState.closeConfirmed ?? true,
     },
     artifact,
     cases: result.itemResults.map((it) => caseMetadata(it, policy)),
@@ -531,6 +532,12 @@ export async function runSuite(
     try {
       await runOne(evaluation, options, emitter, signal);
       completed += 1;
+      // A signal that arrived once this evaluation's cases were done left it completed, but it
+      // still ends the suite.
+      if (signal?.aborted) {
+        cancelled = true;
+        break;
+      }
     } catch (err) {
       if (err instanceof CancelledError) {
         completed += 1;
