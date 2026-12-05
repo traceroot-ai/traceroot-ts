@@ -78,6 +78,28 @@ function loadInstrumentation(pkg: string, exportName: string): InstrumentationCt
   }
 }
 
+// Keys wired by hand in wireInstrumentations rather than through OPENINFERENCE_PACKAGES.
+const CUSTOM_MODULE_KEYS = ['claudeAgentSDK', 'openaiAgents', 'piCodingAgent', 'piAgentCore'];
+
+const SUPPORTED_MODULE_KEYS = new Set<string>([
+  ...Object.keys(OPENINFERENCE_PACKAGES),
+  ...CUSTOM_MODULE_KEYS,
+]);
+
+/**
+ * instrumentModules is only type-checked in TypeScript. From plain JavaScript (or with a cast),
+ * a misspelled or unsupported key such as `openai` or `gemini` is otherwise ignored without a
+ * word, and the user sees no spans and no error. Warn once per unknown key instead.
+ */
+function warnUnknownModuleKeys(instrumentModules: object): void {
+  const unknown = Object.keys(instrumentModules).filter((key) => !SUPPORTED_MODULE_KEYS.has(key));
+  if (unknown.length === 0) return;
+  console.warn(
+    `[traceroot] Ignoring unknown instrumentModules ${unknown.length === 1 ? 'key' : 'keys'}: ` +
+      `${unknown.join(', ')}. Supported keys: ${[...SUPPORTED_MODULE_KEYS].join(', ')}.`,
+  );
+}
+
 /**
  * Wires OpenInference instrumentations based on the instrumentModules option:
  *
@@ -109,6 +131,8 @@ export function wireInstrumentations(
     }
     return;
   }
+
+  warnUnknownModuleKeys(instrumentModules);
 
   const instrs: Instrumentation[] = [];
 
