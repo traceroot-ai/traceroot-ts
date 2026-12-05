@@ -15,7 +15,7 @@ import {
 } from '../spans';
 import type { Tracer } from '@opentelemetry/api';
 import { context, ROOT_CONTEXT } from '@opentelemetry/api';
-import { suppressTracing } from '@opentelemetry/core';
+import { suppressTracing, unsuppressTracing } from '@opentelemetry/core';
 import { runAsEval } from '../local-eval';
 import { evalTracer } from './tracer';
 import { Dataset, DatasetSnapshot, DeferredScore, EvalCase, Score, ScorerContext } from './types';
@@ -978,9 +978,13 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     // Scope suppression to exactly the case-execution phase of a local run: spans created under
     // this context (and their auto-instrumented descendants) are non-recording, so they never
     // forward to the exporter — including late spans whose .end() fires after the run returns.
+    // A reported run's cases are explicitly unsuppressed, as its roots already are (they start on
+    // ROOT_CONTEXT): one started inside a local run's case would otherwise inherit that run's
+    // suppression once a context manager carries it (the app initialized tracing first), and only
+    // its roots would export.
     const work = local
       ? context.with(suppressTracing(context.active()), () => runAsEval(true, runCases))
-      : runAsEval(false, runCases);
+      : context.with(unsuppressTracing(context.active()), () => runAsEval(false, runCases));
     // A repeated signal (saveNow) ends the drain at once.
     const raw = await drainOnAbort(work, options.signal, CANCEL_DRAIN_MS, options.saveNow);
     if (raw === null) {
