@@ -9,13 +9,35 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { trace, type Span } from '@opentelemetry/api';
 
-import { Dataset, Emitter, evaluate, runSuite } from '../src/eval';
+import { Dataset, Emitter, FakeTransport, evaluate, runSuite } from '../src/eval';
 import { TraceRoot, _resetForTesting } from '../src/traceroot';
-import { _isGlobalAutoInitSuppressed } from '../src/spans';
+import { _isGlobalAutoInitSuppressed, _resetSpansState, startSpan } from '../src/spans';
+import { _resetObserveState, observe } from '../src/observe';
+import { CancelledError } from '../src/eval/engine';
 import { TraceRootSpanProcessor, _resetProcessorState } from '../src/processor';
 
 const realFetch = globalThis.fetch;
 const evalDir = join(__dirname, '..', 'src', 'eval').replace(/\\/g, '/');
+
+// Records the names the registered TraceRootSpanProcessor would hand its exporter from now on, and
+// returns them. Replaces the exporting processor's onEnd with a non-forwarding recorder, so no
+// network export can happen even if a span gets that far.
+function spyExporter(): string[] {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const gp = trace.getTracerProvider() as any;
+  const delegate = typeof gp.getDelegate === 'function' ? gp.getDelegate() : gp;
+  const registered = delegate._registeredSpanProcessors as unknown[];
+  const proc = registered.find((p) => p instanceof TraceRootSpanProcessor) as
+    | TraceRootSpanProcessor
+    | undefined;
+  assert.ok(proc, 'a TraceRootSpanProcessor should be registered after initialize()');
+  const exported: string[] = [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (proc as any).inner.onEnd = (span: { name: string }) => {
+    exported.push(span.name);
+  };
+  return exported;
+}
 
 beforeEach(() => {
   delete process.env['TRACEROOT_API_KEY'];
@@ -97,6 +119,125 @@ describe('local-leak hardening + snapshot runner input', () => {
     assert.equal(_isGlobalAutoInitSuppressed(), false, 'suppression released after the run');
   });
 
+  it(
+    'a cancelled local run releases auto-init at once, and the cases it stopped waiting for stay local',
+    { timeout: 20_000 },
+    async () => {
+      process.env['TRACEROOT_API_KEY'] = 'tr-ambient';
+      // Unreachable, and the exporter is spied below, so nothing could leave the machine.
+      process.env['TRACEROOT_HOST_URL'] = 'http://127.0.0.1:9';
+      // A case the run stops waiting for. Once resumed it starts a span through startSpan() and
+      // one the way an instrumented client would, and reports the first one's trace id.
+      const stalledCase = () => {
+        let resume!: () => void;
+        const resumed = new Promise<void>((resolve) => (resume = resolve));
+        let report!: (traceId: string) => void;
+        const done = new Promise<string>((resolve) => (report = resolve));
+        return { resume, resumed, report, done };
+      };
+      // One resumes before anything brings tracing up, the other after something else did.
+      const stalled = { before: stalledCase(), after: stalledCase() };
+      const controller = new AbortController();
+      const ds = new Dataset('late');
+      for (const id of ['a', 'before', 'after']) ds.add(id, { id });
+      try {
+        const err = await evaluate({
+          name: 'late',
+          dataset: ds,
+          local: true,
+          maxConcurrency: 3,
+          signal: controller.signal,
+          task: async (input: unknown) => {
+            const late = stalled[input as keyof typeof stalled];
+            if (late !== undefined) {
+              await late.resumed;
+              const span = startSpan({ name: `late ${String(input)}` });
+              trace
+                .getTracer('app')
+                .startSpan(`late ${String(input)} instrumented`)
+                .end();
+              span.end();
+              late.report(span.traceId);
+            }
+            return input;
+          },
+          scorers: [() => 1],
+          onCaseComplete: () => controller.abort(),
+        }).then(
+          () => null,
+          (e) => e,
+        );
+        assert.ok(err instanceof CancelledError, `expected CancelledError, got ${String(err)}`);
+        assert.equal(_isGlobalAutoInitSuppressed(), false, 'still suppressed outside the run');
+
+        // A case the run stopped waiting for still can't bring up the exporting provider.
+        stalled.before.resume();
+        assert.match(await stalled.before.done, /^0+$/);
+        assert.equal(TraceRoot.isInitialized(), false, 'the late case brought up the exporter');
+
+        // An application span outside the run brings it up as if the run had never happened.
+        const unrelated = startSpan({ name: 'unrelated' });
+        assert.doesNotMatch(unrelated.traceId, /^0+$/, 'an unrelated span got an all-zero id');
+        const exported = spyExporter();
+        unrelated.end();
+
+        // Even with tracing up, a span from a case the run stopped waiting for is never exported.
+        stalled.after.resume();
+        await stalled.after.done;
+        assert.deepEqual(exported, ['unrelated']);
+      } finally {
+        stalled.before.resume();
+        stalled.after.resume();
+        await Promise.all([stalled.before.done, stalled.after.done]);
+        await TraceRoot.shutdown().catch(() => {});
+        delete process.env['TRACEROOT_HOST_URL'];
+      }
+    },
+  );
+
+  it('a local run never tells its case to call initialize(), with no context manager registered', async () => {
+    // Without one, the run's suppressed OTel context doesn't reach the case, so its spans are
+    // non-recording only because the run kept tracing from starting. That is the local run doing
+    // its job, not a forgotten initialize().
+    process.env['TRACEROOT_API_KEY'] = 'tr-ambient';
+    _resetSpansState();
+    _resetObserveState();
+    const warnings: string[] = [];
+    const restore = console.warn;
+    console.warn = (...a: unknown[]) => {
+      warnings.push(a.map(String).join(' '));
+    };
+    try {
+      const ds = new Dataset('quiet');
+      ds.add({ q: 1 }, { id: 'a' });
+      await evaluate({
+        name: 'quiet',
+        dataset: ds,
+        local: true,
+        task: async () => {
+          startSpan({ name: 'app' }).end();
+          await observe({ name: 'observed' }, async () => 1);
+          // observe() warns once per process: reset it so the generator path is checked too.
+          _resetObserveState();
+          for await (const _ of observe({ name: 'streamed' }, async function* () {
+            yield 1;
+          })) {
+            // drain
+          }
+          return 1;
+        },
+        scorers: [() => 1],
+      });
+    } finally {
+      console.warn = restore;
+    }
+    assert.equal(TraceRoot.isInitialized(), false);
+    assert.deepEqual(
+      warnings.filter((w) => w.includes('was not called')),
+      [],
+    );
+  });
+
   it('the runner runs an Evaluation whose dataset is a DatasetSnapshot (no caseIds crash)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'snaprun-'));
     const evalFile = join(dir, 'snap_eval.ts');
@@ -125,8 +266,7 @@ describe('local-leak hardening + snapshot runner input', () => {
 // TraceRootSpanProcessor and record which span names it would hand off. The spy does NOT
 // forward to the real OTLP exporter, so the test stays offline even if a span leaks.
 describe('local: true export suppression at the exporter boundary', () => {
-  // Records the names the inner exporter would receive, and returns them. Replaces
-  // inner.onEnd with a non-forwarding recorder so no network export can happen.
+  // Initializes tracing the way an app would, then spies its exporter (see spyExporter).
   function spyExporterAfterInit(): string[] {
     TraceRoot.initialize({
       apiKey: 'dummy-key',
@@ -134,20 +274,7 @@ describe('local: true export suppression at the exporter boundary', () => {
       disableBatch: true,
       instrumentModules: {}, // no auto-instrumentation; we create the app span by hand
     });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const gp = trace.getTracerProvider() as any;
-    const delegate = typeof gp.getDelegate === 'function' ? gp.getDelegate() : gp;
-    const registered = delegate._registeredSpanProcessors as unknown[];
-    const proc = registered.find((p) => p instanceof TraceRootSpanProcessor) as
-      | TraceRootSpanProcessor
-      | undefined;
-    assert.ok(proc, 'a TraceRootSpanProcessor should be registered after initialize()');
-    const exported: string[] = [];
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (proc as any).inner.onEnd = (span: { name: string }) => {
-      exported.push(span.name);
-    };
-    return exported;
+    return spyExporter();
   }
 
   beforeEach(() => {
@@ -217,6 +344,45 @@ describe('local: true export suppression at the exporter boundary', () => {
       ['unrelated.work'],
       'a concurrent span outside the run still exports',
     );
+  });
+
+  it("a reported run started inside a local run's case still exports", async () => {
+    // The innermost run decides whether a case is local. Tracing comes up inside the local case,
+    // after the run set up its suppressed OTel context with no context manager to carry it, so
+    // that suppression doesn't reach the reported run either: only the local mark could drop it.
+    _resetSpansState();
+    let exported: string[] = [];
+    const outer = new Dataset('outer');
+    outer.add({ q: 1 }, { id: 'a' });
+    const inner = new Dataset('inner');
+    inner.add({ q: 2 }, { id: 'b' });
+    await evaluate({
+      name: 'outer',
+      dataset: outer,
+      local: true,
+      task: async () => {
+        exported = spyExporterAfterInit();
+        await evaluate({
+          name: 'inner',
+          dataset: inner,
+          transport: new FakeTransport(),
+          task: () => {
+            startSpan({ name: 'inner.app' }).end();
+            return 1;
+          },
+          scorers: [
+            function innerScore() {
+              return 1;
+            },
+          ],
+        });
+        // Back in the local case: still local.
+        startSpan({ name: 'outer.app' }).end();
+        return 1;
+      },
+      scorers: [() => 1],
+    });
+    assert.deepEqual([...exported].sort(), ['evaluation-item', 'inner.app', 'innerScore', 'task']);
   });
 
   it('a span created inside the suppressed run is non-recording — a late .end() never forwards', async () => {
