@@ -131,8 +131,9 @@ describe('wireOllamaInstrumentation()', () => {
     assert.equal(cleanedUp, true);
     assert.equal(exporter.getFinishedSpans().length, 2);
 
-    // Calling abort() on an active stream ends the span with error status
+    // Calling abort() on an active stream closes inner iterator and ends the span with error status
     aborted = false;
+    cleanedUp = false;
     const stream3 = await (
       mockOllama.chat as (req: unknown) => Promise<AsyncIterable<unknown> & { abort?: () => void }>
     )({
@@ -143,7 +144,9 @@ describe('wireOllamaInstrumentation()', () => {
     const iter3 = stream3[Symbol.asyncIterator]();
     await iter3.next();
     stream3.abort?.();
+    await new Promise((r) => setTimeout(r, 0));
     assert.equal(aborted, true);
+    assert.equal(cleanedUp, true);
     const spansAfterAbort = exporter.getFinishedSpans();
     assert.equal(spansAfterAbort.length, 3);
     assert.equal(spansAfterAbort[2].status.code, SpanStatusCode.ERROR);
@@ -250,9 +253,20 @@ describe('wireOllamaInstrumentation()', () => {
     wireOllamaInstrumentation(customClient);
     await customClient.chat({ model: 'mistral', messages: [{ role: 'user', content: 'hey' }] });
 
+    // Also verify wiring an unpatched client instance directly works independently
+    class UnpatchedClient {
+      async chat(req: { model: string; messages: unknown[] }) {
+        return { model: req.model, message: { role: 'assistant', content: 'direct' } };
+      }
+    }
+    const directClient = new UnpatchedClient();
+    wireOllamaInstrumentation(directClient);
+    await directClient.chat({ model: 'gemma3', messages: [{ role: 'user', content: 'hi' }] });
+
     const spans = exporter.getFinishedSpans();
-    assert.equal(spans.length, 1);
+    assert.equal(spans.length, 2);
     assert.equal(spans[0].attributes['llm.model_name'], 'mistral');
+    assert.equal(spans[1].attributes['llm.model_name'], 'gemma3');
   });
 
   it('ignores non-finite or negative token counts', async () => {

@@ -183,8 +183,15 @@ function wrapStream(
 
   if (typeof stream.abort === 'function') {
     iterator.abort = () => {
+      const wasClosed = closed;
       closed = true;
       stream.abort!();
+      if (!wasClosed && typeof inner.return === 'function') {
+        Promise.resolve(inner.return())
+          .then(() => fail(new Error('Stream aborted')))
+          .catch((err) => fail(err));
+        return;
+      }
       fail(new Error('Stream aborted'));
     };
   }
