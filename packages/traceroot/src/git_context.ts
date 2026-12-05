@@ -22,11 +22,35 @@ export function getGitRoot(): string | undefined {
   return _gitRootCache || undefined;
 }
 
-function relativePath(filepath: string): string | undefined {
-  const gitRoot = getGitRoot();
-  if (gitRoot && filepath.startsWith(gitRoot)) {
-    return filepath.slice(gitRoot.length).replace(/^[/\\]/, '');
+function normalizeSlashes(p: string): string {
+  return p.replace(/\\/g, '/');
+}
+
+function normalizeDriveLetter(p: string): string {
+  return p.replace(/^[A-Z]:(?=\/|$)/, (m) => m.toLowerCase());
+}
+
+export function relativePath(
+  filepath: string,
+  gitRoot: string | undefined = getGitRoot(),
+): string | undefined {
+  if (!gitRoot) return undefined;
+
+  const normRoot = normalizeSlashes(gitRoot).replace(/\/+$/, '') || '/';
+  const normFile = normalizeSlashes(filepath);
+
+  const cmpRoot = normalizeDriveLetter(normRoot);
+  const cmpFile = normalizeDriveLetter(normFile);
+
+  if (cmpRoot === '/') {
+    return cmpFile.startsWith('/') ? normFile.slice(1) : undefined;
   }
+
+  const prefix = `${cmpRoot}/`;
+  if (cmpFile.startsWith(prefix)) {
+    return normFile.slice(prefix.length);
+  }
+
   // If we can't make the path relative, don't stamp it — avoid leaking absolute paths.
   return undefined;
 }
@@ -176,8 +200,10 @@ export function captureSourceLocation(): { file?: string; line?: number; functio
 
   const lines = stack.split('\n').slice(1); // remove "Error" header line
   for (const line of lines) {
-    if (line.includes('/packages/traceroot/src/')) continue;
-    if (line.includes('/node_modules/')) continue;
+    const normalizedLine = normalizeSlashes(line);
+    if (normalizedLine.includes('/packages/traceroot/src/')) continue;
+    if (normalizedLine.includes('/packages/traceroot/dist/')) continue;
+    if (normalizedLine.includes('/node_modules/')) continue;
     if (line.includes('(node:')) continue; // skip Node.js built-in frames (e.g. node:internal/async_local_storage)
 
     // Parse "    at functionName (file:line:col)" or "    at file:line:col"
