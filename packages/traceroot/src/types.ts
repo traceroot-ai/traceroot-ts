@@ -118,6 +118,12 @@ export interface InitializeOptions {
      * `instrumentPiAgentCore(mod, config)` directly for that.
      */
     piAgentCore?: unknown;
+    /**
+     * Native `ollama` npm package ref (`import ollama from 'ollama'`,
+     * `import * as ollama from 'ollama'`, `{ Ollama }`, or an `Ollama` instance).
+     * Instruments `chat()` and `generate()` (regular and streaming).
+     */
+    ollama?: unknown;
   };
   /** Use SimpleSpanProcessor instead of BatchSpanProcessor. Useful for scripts/tests. */
   disableBatch?: boolean;
