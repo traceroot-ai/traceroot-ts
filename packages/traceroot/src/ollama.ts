@@ -23,9 +23,15 @@ interface OllamaChunk {
 }
 
 type OllamaMethod = (request: OllamaRequest, ...rest: unknown[]) => Promise<unknown>;
+type WrappedFn = (...args: unknown[]) => unknown;
 type PatchTarget = Record<string, unknown>;
 
 const patched = new WeakSet<object>();
+const wrappedFns = new WeakSet<WrappedFn>();
+
+function validCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
 
 function recordError(span: Span, err: unknown): void {
   span.recordException(err instanceof Error ? err : new Error(String(err)));
@@ -51,13 +57,15 @@ function finalizeSpan(
   span: Span,
   model: string | undefined,
   output: unknown,
-  promptTokens: number | undefined,
-  completionTokens: number | undefined,
+  promptTokens: unknown,
+  completionTokens: unknown,
 ): void {
+  const input = validCount(promptTokens);
+  const completion = validCount(completionTokens);
   applyModel(span, model);
   if (output !== undefined) applyIO(span, { output });
-  if (promptTokens !== undefined || completionTokens !== undefined) {
-    applyUsage(span, { input: promptTokens, output: completionTokens });
+  if (input !== undefined || completion !== undefined) {
+    applyUsage(span, { input, output: completion });
   }
   span.end();
 }
@@ -103,6 +111,13 @@ function wrapStream(
     finalizeSpan(span, model, output, promptTokens, completionTokens);
   };
 
+  const fail = (err: unknown) => {
+    if (settled) return;
+    settled = true;
+    recordError(span, err);
+    span.end();
+  };
+
   const iterator: AsyncIterator<OllamaChunk> & AsyncIterable<OllamaChunk> & { abort?: () => void } =
     {
       [Symbol.asyncIterator]() {
@@ -127,37 +142,38 @@ function wrapStream(
           } else if (typeof chunk?.response === 'string') {
             text += chunk.response;
           }
-          if (typeof chunk?.prompt_eval_count === 'number') promptTokens = chunk.prompt_eval_count;
-          if (typeof chunk?.eval_count === 'number') completionTokens = chunk.eval_count;
+          const pt = validCount(chunk?.prompt_eval_count);
+          if (pt !== undefined) promptTokens = pt;
+          const ct = validCount(chunk?.eval_count);
+          if (ct !== undefined) completionTokens = ct;
           return step;
         } catch (err) {
           closed = true;
-          if (!settled) {
-            settled = true;
-            recordError(span, err);
-            span.end();
-          }
+          fail(err);
           throw err;
         }
       },
       async return(value?: unknown) {
         try {
-          if (!closed && typeof inner.return === 'function') {
+          if (!closed) {
             closed = true;
-            return await inner.return(value);
+            if (typeof stream.abort === 'function') stream.abort();
+            if (typeof inner.return === 'function') {
+              const res = await inner.return(value);
+              finish();
+              return res;
+            }
           }
-          return { value: value as OllamaChunk, done: true as const };
-        } finally {
           finish();
+          return { value: value as OllamaChunk, done: true as const };
+        } catch (err) {
+          fail(err);
+          throw err;
         }
       },
       async throw(err?: unknown) {
         closed = true;
-        if (!settled) {
-          settled = true;
-          recordError(span, err);
-          span.end();
-        }
+        fail(err);
         if (typeof inner.throw === 'function') {
           return await inner.throw(err);
         }
@@ -166,16 +182,20 @@ function wrapStream(
     };
 
   if (typeof stream.abort === 'function') {
-    iterator.abort = () => stream.abort!();
+    iterator.abort = () => {
+      closed = true;
+      stream.abort!();
+      fail(new Error('Stream aborted'));
+    };
   }
   return iterator;
 }
 
 function wrapMethod(target: PatchTarget, kind: MethodKind): void {
   const original = target[kind];
-  if (typeof original !== 'function') return;
+  if (typeof original !== 'function' || wrappedFns.has(original as WrappedFn)) return;
 
-  target[kind] = async function (this: unknown, ...args: unknown[]) {
+  const wrapped: WrappedFn = async function (this: unknown, ...args: unknown[]) {
     const req = args[0] as OllamaRequest | undefined;
     const span = trace.getTracer('@traceroot-ai/ollama').startSpan(`ollama.${kind}`, {
       attributes: { [OI_SPAN_KIND]: 'LLM' },
@@ -202,6 +222,8 @@ function wrapMethod(target: PatchTarget, kind: MethodKind): void {
       throw err;
     }
   };
+  wrappedFns.add(wrapped);
+  target[kind] = wrapped;
 }
 
 function collectTargets(moduleRef: unknown): PatchTarget[] {

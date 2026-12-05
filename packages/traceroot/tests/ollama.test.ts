@@ -110,17 +110,15 @@ describe('wireOllamaInstrumentation()', () => {
     assert.deepEqual(chunks, ['Hel', 'lo']);
     assert.equal(cleanedUp, true);
 
-    stream.abort?.();
-    assert.equal(aborted, true);
-
     const spans = exporter.getFinishedSpans();
     assert.equal(spans.length, 1);
     assert.equal(spans[0].attributes['llm.token_count.prompt'], 8);
     assert.equal(spans[0].attributes['llm.token_count.completion'], 2);
     assert.ok(String(spans[0].attributes['output.value']).includes('"content":"Hello"'));
 
-    // Early break still closes inner generator and ends span
+    // Early break aborts the source stream, closes inner generator, and ends span
     cleanedUp = false;
+    aborted = false;
     const stream2 = await (mockOllama.chat as (req: unknown) => Promise<AsyncIterable<unknown>>)({
       model: 'llama3.2',
       messages: [{ role: 'user', content: 'Stop' }],
@@ -129,8 +127,27 @@ describe('wireOllamaInstrumentation()', () => {
     for await (const _chunk of stream2) {
       break;
     }
+    assert.equal(aborted, true);
     assert.equal(cleanedUp, true);
     assert.equal(exporter.getFinishedSpans().length, 2);
+
+    // Calling abort() on an active stream ends the span with error status
+    aborted = false;
+    const stream3 = await (
+      mockOllama.chat as (req: unknown) => Promise<AsyncIterable<unknown> & { abort?: () => void }>
+    )({
+      model: 'llama3.2',
+      messages: [{ role: 'user', content: 'Abort' }],
+      stream: true,
+    });
+    const iter3 = stream3[Symbol.asyncIterator]();
+    await iter3.next();
+    stream3.abort?.();
+    assert.equal(aborted, true);
+    const spansAfterAbort = exporter.getFinishedSpans();
+    assert.equal(spansAfterAbort.length, 3);
+    assert.equal(spansAfterAbort[2].status.code, SpanStatusCode.ERROR);
+    assert.equal(spansAfterAbort[2].status.message, 'Stream aborted');
   });
 
   it('traces generate() (regular and streaming)', async () => {
@@ -230,10 +247,32 @@ describe('wireOllamaInstrumentation()', () => {
     wireOllamaInstrumentation(mod);
 
     const customClient = new FakeOllama();
+    wireOllamaInstrumentation(customClient);
     await customClient.chat({ model: 'mistral', messages: [{ role: 'user', content: 'hey' }] });
 
     const spans = exporter.getFinishedSpans();
     assert.equal(spans.length, 1);
     assert.equal(spans[0].attributes['llm.model_name'], 'mistral');
+  });
+
+  it('ignores non-finite or negative token counts', async () => {
+    const mockOllama = {
+      async generate(req: { model: string; prompt: string }) {
+        return {
+          model: req.model,
+          response: 'ok',
+          prompt_eval_count: -5,
+          eval_count: Number.NaN,
+        };
+      },
+    };
+
+    wireOllamaInstrumentation(mockOllama);
+    await mockOllama.generate({ model: 'llama3.2', prompt: 'hi' });
+
+    const spans = exporter.getFinishedSpans();
+    assert.equal(spans.length, 1);
+    assert.equal(spans[0].attributes['llm.token_count.prompt'], undefined);
+    assert.equal(spans[0].attributes['llm.token_count.completion'], undefined);
   });
 });
