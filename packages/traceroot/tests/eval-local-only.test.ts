@@ -385,6 +385,45 @@ describe('local: true export suppression at the exporter boundary', () => {
     assert.deepEqual([...exported].sort(), ['evaluation-item', 'inner.app', 'innerScore', 'task']);
   });
 
+  it("a reported run inside a local run's case exports when the app initialized tracing first", async () => {
+    // The usual order for an instrumented app: tracing is up before the local run starts, so a
+    // context manager carries the local run's suppressed context into its case, and from there
+    // into the reported run started in it.
+    _resetSpansState();
+    const exported = spyExporterAfterInit();
+    const outer = new Dataset('outer');
+    outer.add({ q: 1 }, { id: 'a' });
+    const inner = new Dataset('inner');
+    inner.add({ q: 2 }, { id: 'b' });
+    await evaluate({
+      name: 'outer',
+      dataset: outer,
+      local: true,
+      task: async () => {
+        startSpan({ name: 'outer.before' }).end();
+        await evaluate({
+          name: 'inner',
+          dataset: inner,
+          transport: new FakeTransport(),
+          task: () => {
+            startSpan({ name: 'inner.app' }).end();
+            return 1;
+          },
+          scorers: [
+            function innerScore() {
+              return 1;
+            },
+          ],
+        });
+        // Back in the local case: still suppressed.
+        startSpan({ name: 'outer.after' }).end();
+        return 1;
+      },
+      scorers: [() => 1],
+    });
+    assert.deepEqual([...exported].sort(), ['evaluation-item', 'inner.app', 'innerScore', 'task']);
+  });
+
   it('a span created inside the suppressed run is non-recording — a late .end() never forwards', async () => {
     const exported = spyExporterAfterInit();
     // Captured inside the run (under suppression) but NOT ended there; ended after the run
