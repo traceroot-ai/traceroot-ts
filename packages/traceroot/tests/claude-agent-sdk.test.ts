@@ -828,4 +828,54 @@ describe('Claude Agent SDK instrumentation', () => {
     const querySpans = exporter.getFinishedSpans().filter((s) => s.name === 'ClaudeAgent.query');
     assert.equal(querySpans.length, 1);
   });
+
+  it('records a failed close() as an errored query span', async () => {
+    const sdk = {
+      query(_params: QueryParams) {
+        const stream = (async function* () {
+          yield { type: 'system', subtype: 'init', session_id: 'session-1' };
+          await sleep(1_000);
+        })();
+        return Object.assign(stream, {
+          close() {
+            throw new Error('close failed');
+          },
+        });
+      },
+    };
+
+    wireClaudeAgentSDKInstrumentation(sdk);
+
+    const q = sdk.query({ prompt: 'test prompt' });
+    await q.next();
+    assert.throws(() => q.close(), /close failed/);
+
+    const querySpans = exporter.getFinishedSpans().filter((s) => s.name === 'ClaudeAgent.query');
+    assert.equal(querySpans.length, 1);
+    assert.equal(querySpans[0].status.code, 2);
+    assert.equal(querySpans[0].status.message, 'close failed');
+  });
+
+  it('reports the Query control methods to `in` before anything else is accessed', async () => {
+    const sdk = {
+      query(_params: QueryParams) {
+        const stream = (async function* () {
+          yield { type: 'result', result: 'done', usage: { input_tokens: 1, output_tokens: 1 } };
+        })();
+        return Object.assign(stream, { async setPermissionMode(_mode: string) {} });
+      },
+    };
+
+    wireClaudeAgentSDKInstrumentation(sdk);
+
+    const q = sdk.query({ prompt: 'test prompt' });
+    assert.equal('setPermissionMode' in q, true);
+    assert.equal('notAControl' in q, false);
+    for await (const _message of q) {
+      // Exhaust the stream.
+    }
+
+    const querySpans = exporter.getFinishedSpans().filter((s) => s.name === 'ClaudeAgent.query');
+    assert.equal(querySpans.length, 1);
+  });
 });

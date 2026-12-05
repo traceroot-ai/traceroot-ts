@@ -899,18 +899,34 @@ function wrapQuery(
         if (prop === 'close') {
           // close() ends the stream without the iterator seeing it finish.
           return (...args: unknown[]) => {
+            const fail = (error: unknown): never => {
+              const message = error instanceof Error ? error.message : String(error);
+              finish({ code: SpanStatusCode.ERROR, message }, error);
+              throw error;
+            };
+            let result: unknown;
             try {
-              return (value as (...a: unknown[]) => unknown).apply(query, args);
-            } finally {
-              finish();
+              result = (value as (...a: unknown[]) => unknown).apply(query, args);
+            } catch (error) {
+              return fail(error);
             }
+            if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+              return Promise.resolve(result).then((resolved) => {
+                finish();
+                return resolved;
+              }, fail);
+            }
+            finish();
+            return result;
           };
         }
         return (value as (...a: unknown[]) => unknown).bind(query);
       },
       has(target, prop) {
         if (Reflect.has(target, prop)) return true;
-        return traced ? Reflect.has(traced.query as object, prop) : false;
+        // Feature detection (`'interrupt' in q`) must see the real Query's
+        // controls, so it starts tracing like any other access would.
+        return Reflect.has(start().query as object, prop);
       },
     });
   };
