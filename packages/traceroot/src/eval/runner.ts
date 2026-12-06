@@ -165,7 +165,13 @@ function countSelectedCases(
   const items: EvalCase[] =
     data instanceof Dataset ? [...data] : isDatasetSnapshot(data) ? data.cases : data;
   if (!select) return items.length;
-  return items.filter(select).length;
+  // Keep inline cases consistent with the evaluation engine, which assigns positional ids
+  // before applying `select`.
+  return items
+    .map((item, i) =>
+      item.id === undefined || item.id === null ? { ...item, id: `case-${i}` } : item,
+    )
+    .filter(select).length;
 }
 
 function caseIds(data: Dataset | DatasetSnapshot | EvalCase[]): string[] {
