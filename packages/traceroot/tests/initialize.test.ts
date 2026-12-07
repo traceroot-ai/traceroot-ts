@@ -612,4 +612,28 @@ describe('TraceRoot.initialize() rollback on Cloudflare Workers', () => {
     assert.doesNotMatch(result.stdout, /not implemented/);
     assert.match(result.stdout, /SECOND:true:true/);
   });
+
+  it('shutdown() resolves when AsyncLocalStorage.disable() is not implemented', () => {
+    const tsxLoader = pathToFileURL(
+      path.join(process.cwd(), 'node_modules', 'tsx', 'dist', 'loader.mjs'),
+    ).href;
+    const script = `
+      const { AsyncLocalStorage } = require('node:async_hooks');
+      AsyncLocalStorage.prototype.disable = () => {
+        throw new Error('asyncLocalStorage.disable() is not implemented');
+      };
+      const { TraceRoot } = require('./src/traceroot.ts');
+      TraceRoot.initialize({ apiKey: 'k', disableBatch: true });
+      TraceRoot.shutdown().then(
+        () => console.log('SHUTDOWN:ok:' + TraceRoot.isInitialized()),
+        (e) => console.log('SHUTDOWN:threw:' + e.message),
+      );
+    `;
+    const result = spawnSync(process.execPath, ['--import', tsxLoader, '-e', script], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /SHUTDOWN:ok:false/);
+  });
 });

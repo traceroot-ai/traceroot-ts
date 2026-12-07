@@ -362,15 +362,7 @@ export class TraceRoot {
     try {
       wireInstrumentations(options.instrumentModules);
     } catch (err) {
-      // Each step on its own: workerd does not implement AsyncLocalStorage.disable(), and
-      // that must not skip the rest of the rollback or replace the error the caller sees.
-      for (const api of [trace, context, propagation]) {
-        try {
-          api.disable();
-        } catch {
-          // best effort; the original error below is what matters
-        }
-      }
+      disableGlobals();
       void _provider.shutdown().catch(() => {});
       _provider = undefined;
       _redactingExporter = undefined;
@@ -420,9 +412,7 @@ export class TraceRoot {
 
       // Release the global tracer/context/propagation registration so a later
       // initialize() re-registers cleanly instead of losing to this dead provider.
-      trace.disable();
-      context.disable();
-      propagation.disable();
+      disableGlobals();
     }
   }
 
@@ -436,6 +426,21 @@ export class TraceRoot {
     // TRACEROOT_HOST_URL env fallback — matching the module-load invariant above.
     _baseUrl = undefined;
     _isInitialized = false;
+  }
+}
+
+/**
+ * Release the global tracer, context and propagation registrations. Each on its own:
+ * workerd does not implement AsyncLocalStorage.disable(), so context.disable() throws
+ * there, and that must not skip the others or replace the error a caller sees.
+ */
+function disableGlobals(): void {
+  for (const api of [trace, context, propagation]) {
+    try {
+      api.disable();
+    } catch {
+      // best effort
+    }
   }
 }
 
@@ -453,7 +458,5 @@ export function _resetForTesting(): void {
   _resetProcessorState();
   _resetObserveState();
   _resetGitContextCache();
-  trace.disable();
-  context.disable();
-  propagation.disable();
+  disableGlobals();
 }
