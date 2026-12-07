@@ -548,6 +548,9 @@ async function runCase(
         };
         try {
           for (const scorer of scorers) {
+            // A cancelled run that stopped waiting for this case was finalized without it: nothing
+            // reads a score from now on, and a scorer can make paid calls.
+            if (drain?.abandoned) break;
             // The DECLARED name (same resolver the manifest uses) — the emitted Score, the
             // ownership key and the registered definition must agree or the platform drops the
             // metric's policy.
