@@ -362,9 +362,15 @@ export class TraceRoot {
     try {
       wireInstrumentations(options.instrumentModules);
     } catch (err) {
-      trace.disable();
-      context.disable();
-      propagation.disable();
+      // Each step on its own: workerd does not implement AsyncLocalStorage.disable(), and
+      // that must not skip the rest of the rollback or replace the error the caller sees.
+      for (const api of [trace, context, propagation]) {
+        try {
+          api.disable();
+        } catch {
+          // best effort; the original error below is what matters
+        }
+      }
       void _provider.shutdown().catch(() => {});
       _provider = undefined;
       _redactingExporter = undefined;
