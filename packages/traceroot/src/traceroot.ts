@@ -9,6 +9,7 @@ import {
 } from '@opentelemetry/api';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { FetchSpanExporter, isWorkerd } from './fetch-exporter';
 import {
   OpenInferenceBatchSpanProcessor,
   OpenInferenceSimpleSpanProcessor,
@@ -226,12 +227,14 @@ export class TraceRoot {
     };
     const target = resolveExportTarget(baseUrl, apiKey, sdkHeaders, options.internalExport);
 
-    const otlpExporter = new OTLPTraceExporter({
-      url: target.url,
-      headers: target.headers,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      compression: 'gzip' as any,
-    });
+    const otlpExporter = isWorkerd()
+      ? new FetchSpanExporter({ url: target.url, headers: target.headers })
+      : new OTLPTraceExporter({
+          url: target.url,
+          headers: target.headers,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          compression: 'gzip' as any,
+        });
     const redactingExporter =
       options.redact !== undefined
         ? new RedactingSpanExporter(otlpExporter, options.redact)

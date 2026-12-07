@@ -144,6 +144,9 @@ importers:
       '@opentelemetry/instrumentation':
         specifier: ^0.46.0
         version: 0.46.0(@opentelemetry/api@1.9.1)
+      '@opentelemetry/otlp-transformer':
+        specifier: ^0.57.2
+        version: 0.57.2(@opentelemetry/api@1.9.1)
       '@opentelemetry/resources':
         specifier: ^1.30.1
         version: 1.30.1(@opentelemetry/api@1.9.1)
@@ -156,6 +159,9 @@ importers:
       '@opentelemetry/semantic-conventions':
         specifier: ^1.40.0
         version: 1.40.0
+      protobufjs:
+        specifier: ^7.3.0
+        version: 7.6.6
     devDependencies:
       '@anthropic-ai/sdk':
         specifier: ^1.3.0
