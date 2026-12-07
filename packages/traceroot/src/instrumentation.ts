@@ -91,8 +91,13 @@ function isPassedInstrumentation(entry: unknown): entry is OpenInferenceInstrume
     typeof entry === 'object' &&
     entry !== null &&
     'module' in entry &&
-    typeof (entry as { instrumentation?: unknown }).instrumentation === 'function'
+    isConstructor((entry as { instrumentation?: unknown }).instrumentation)
   );
+}
+
+/** Classes have a prototype; arrow functions do not and cannot be called with `new`. */
+function isConstructor(value: unknown): boolean {
+  return typeof value === 'function' && value.prototype !== undefined;
 }
 
 /**

@@ -112,7 +112,12 @@ describe('wireInstrumentations() with a passed-in instrumentation class', () => 
       return orig.apply(this, [request, ...rest]);
     };
     class Fake {
-      constructor(options) { Fake.options = options; this.config = options?.instrumentationConfig ?? {}; }
+      // Like InstrumentationBase: enable() runs in the constructor unless disabled.
+      constructor(options) {
+        Fake.options = options;
+        this.config = options?.instrumentationConfig ?? {};
+        if (this.config.enabled !== false) this.enable();
+      }
       instrumentationName = 'fake';
       manuallyInstrument(mod) { console.log('PATCHED:' + mod.name); }
       setTracerProvider() {}
@@ -204,6 +209,22 @@ describe('wireInstrumentations() with a passed-in instrumentation class', () => 
     const result = runScript(`${preamble}
       try {
         wireInstrumentations({ openAI: { module: { name: 'openai-mod' }, instrumentation: undefined } });
+        console.log('SHOULD_HAVE_THROWN');
+      } catch (e) {
+        console.log('THREW:' + e.message);
+      }
+    `);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.ok(
+      result.stdout.includes('THREW:[traceroot] instrumentModules.openAI.instrumentation must be'),
+      result.stdout,
+    );
+  });
+
+  it('rejects an arrow function passed as the instrumentation', () => {
+    const result = runScript(`${preamble}
+      try {
+        wireInstrumentations({ openAI: { module: { name: 'openai-mod' }, instrumentation: () => ({}) } });
         console.log('SHOULD_HAVE_THROWN');
       } catch (e) {
         console.log('THREW:' + e.message);
