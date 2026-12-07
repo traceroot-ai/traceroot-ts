@@ -193,23 +193,37 @@ describe('a cancelled run does not wait on a case that never settles', () => {
       const completed: string[] = [];
       let release!: () => void;
       const stalled = new Promise<void>((resolve) => (release = resolve));
+      const returned: unknown[] = [];
       const task = async (input: unknown) => {
         if (input === 'stalled') await stalled;
         // Still running when the abort arrives, but settles well within the bound.
         if (input === 'late') await new Promise((resolve) => setTimeout(resolve, 200));
+        returned.push(input);
         return input;
       };
+      const scored: string[] = [];
+      const first = async (ctx: ScorerContext) => {
+        scored.push(`first ${ctx.input}`);
+        if (ctx.input === 'scoring') await stalled;
+        return 1;
+      };
+      const second = (ctx: ScorerContext) => {
+        scored.push(`second ${ctx.input}`);
+        return 1;
+      };
       const data = new Dataset('d');
-      for (const id of ['a', 'b', 'c', 'late', 'stalled']) data.add(id, { id, expected: id });
+      // 'stalled' is still in its task when the drain runs out, and 'scoring' in its first scorer.
+      const ids = ['a', 'b', 'c', 'late', 'stalled', 'scoring'];
+      for (const id of ids) data.add(id, { id, expected: id });
 
       let abortedAt = 0;
       const err = await evaluate({
         name: 'r',
         dataset: data,
         task,
-        scorers: [ok],
+        scorers: [first, second],
         transport: t,
-        maxConcurrency: 5,
+        maxConcurrency: 6,
         signal: controller.signal,
         onCaseComplete: (item) => {
           completed.push(item.caseId);
@@ -226,7 +240,7 @@ describe('a cancelled run does not wait on a case that never settles', () => {
 
       assert.ok(err instanceof CancelledError, `expected CancelledError, got ${String(err)}`);
       assert.equal(t.lastFinishStatus, 'incomplete');
-      // The case that settled in time is kept; the one still running is left out, not errored.
+      // The case that settled in time is kept; those still running are left out, not errored.
       assert.deepEqual([...completed].sort(), ['a', 'b', 'c', 'late']);
       const recorded = t.calls.filter((call) => call[0] === 'record_item_result').map((c) => c[1]);
       assert.deepEqual([...recorded].sort(), ['a', 'b', 'c', 'late']);
@@ -234,8 +248,14 @@ describe('a cancelled run does not wait on a case that never settles', () => {
       assert.ok(waited >= CANCEL_DRAIN_MS - 50, `finalized after ${waited} ms, before the bound`);
       assert.ok(waited < CANCEL_DRAIN_MS + 1_000, `finalized after ${waited} ms`);
 
-      // The stalled case settles after the run was finalized without it: it must change nothing.
+      // The stalled cases settle after the run was finalized without them: that must change nothing.
       const callsAtFinish = t.calls.length;
+      const scoredAtFinish = [...scored];
+      assert.ok(!returned.includes('stalled'));
+      assert.deepEqual(
+        scored.filter((call) => call.endsWith('scoring')),
+        ['first scoring'],
+      );
       const unhandled: unknown[] = [];
       const onUnhandled = (reason: unknown) => unhandled.push(reason);
       process.on('unhandledRejection', onUnhandled);
@@ -248,6 +268,11 @@ describe('a cancelled run does not wait on a case that never settles', () => {
       assert.deepEqual([...completed].sort(), ['a', 'b', 'c', 'late']);
       assert.equal(t.calls.length, callsAtFinish);
       assert.deepEqual(unhandled, []);
+      // No scorer starts for either: not for the task that returns now, and not the one after the
+      // scorer that returns now.
+      assert.ok(returned.includes('stalled'), "the stalled case's task never returned");
+      assert.deepEqual(scored, scoredAtFinish);
+      assert.equal(scored.filter((call) => call.endsWith('stalled')).length, 0);
     },
   );
 });
