@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 // The SDK is published unbundled. When a consumer bundles their app with node_modules
@@ -38,5 +41,30 @@ describe('consumer bundling boundary', () => {
       !inlined.some((file) => file.includes('client-bedrock-runtime')),
       'the Bedrock client (a peer of an optional instrumentation) was bundled',
     );
+  });
+  // Cloudflare Workers runs the consumer bundle as an ES module, where __filename does not
+  // exist. The banner gives the bundle a require (as workerd's nodejs_compat does) and
+  // nothing else, so any module-level use of __filename fails this import.
+  it('loads as an ES module bundle, where __filename is not defined', async () => {
+    const result = await build({
+      entryPoints: [path.join(process.cwd(), 'src', 'index.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      write: false,
+      logLevel: 'silent',
+      banner: {
+        js: "import { createRequire as createBannerRequire } from 'node:module'; const require = createBannerRequire(import.meta.url);",
+      },
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'traceroot-esm-'));
+    const file = path.join(dir, 'index.mjs');
+    fs.writeFileSync(file, result.outputFiles[0].text);
+    try {
+      const mod = await import(pathToFileURL(file).href);
+      assert.equal(typeof mod.TraceRoot.initialize, 'function');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
