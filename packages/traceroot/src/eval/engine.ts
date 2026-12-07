@@ -1133,6 +1133,16 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     emittedMetrics: Object.fromEntries(
       [...emittedOwnership].map(([def, metrics]) => [def, [...metrics].sort()]),
     ),
+    // Retain the identity the run registered under so an explicit result.upload() re-registers the
+    // same evaluationKey/environment instead of falling back to the display name and the
+    // "evaluation" default — the platform resolves the key before clientRunId, so that fallback
+    // would file the retry under a different evaluation. Taken from the transport (the value
+    // actually sent; a key set directly on it wins over the option), falling back to the run
+    // options for transports that don't carry the fields (e.g. FakeTransport on a local
+    // "run now, upload later" run).
+    evaluationKey:
+      (active as { evaluationKey?: string | null }).evaluationKey ?? options.evaluationKey ?? null,
+    environment: (active as { environment?: string }).environment ?? environment,
   });
 
   // When the bar was shown (interactive), print the run's summary too — so calling evaluate() on a
