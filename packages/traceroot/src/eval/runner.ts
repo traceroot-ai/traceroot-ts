@@ -38,6 +38,7 @@ import {
   makeRunResult,
 } from './results';
 import { CancelledError, isDatasetSnapshot } from './engine';
+import { EvalTransport } from './transport';
 import { PlatformTransport, ScorerSpec } from './platform';
 import { describeScorers } from './scorers';
 
@@ -654,6 +655,12 @@ async function runOne(
         localRunId: ce?.localRunId,
         runId: ce?.runId,
         uploadState: ce?.uploadState,
+        // The transport the run actually used: a non-reporting run clears the definition's
+        // transport, so preferring it here would record an identity the run never registered
+        // under.
+        transport: ('transport' in overrides ? overrides.transport : evaluation.transport) as
+          | EvalTransport
+          | undefined,
       });
     } else {
       throw err;
@@ -707,7 +714,12 @@ function partialResult(
   evaluation: Evaluation,
   collected: EvalItemResult[],
   candidateVersion: string | null,
-  run?: { localRunId?: string; runId?: string | null; uploadState?: UploadState },
+  run?: {
+    localRunId?: string;
+    runId?: string | null;
+    uploadState?: UploadState;
+    transport?: EvalTransport;
+  },
 ): EvalRunResult {
   const data = evaluation.dataset;
   let datasetId = 'ds_inline';
@@ -742,14 +754,14 @@ function partialResult(
       runId: run?.runId ?? null,
       candidateVersion,
       dataset,
-      // The identity the run registered under: a key set on an explicit transport wins over the
-      // definition's, as it does in the engine's registration seam.
+      // The identity the run registered under: a key set on the transport the run actually used
+      // wins over the definition's, as it does in the engine's registration seam.
       evaluationKey:
-        (evaluation.transport as { evaluationKey?: string | null } | undefined)?.evaluationKey ??
+        (run?.transport as { evaluationKey?: string | null } | undefined)?.evaluationKey ??
         evaluation.evaluationKey ??
         null,
       environment:
-        (evaluation.transport as { environment?: string } | undefined)?.environment ??
+        (run?.transport as { environment?: string } | undefined)?.environment ??
         evaluation.environment ??
         'evaluation',
     },

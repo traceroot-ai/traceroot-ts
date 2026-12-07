@@ -492,13 +492,35 @@ export class EvalRunResult {
         evaluationKey: this.evaluationKey,
         environment: this.environment ?? 'evaluation',
       });
-    } else if (this.scorerSpecs && 'scorerSpecs' in active) {
-      // An EXPLICIT transport gets the same retained policy the auto-built one above gets: without
-      // it a caller-supplied PlatformTransport registers policy-less and every replayed numeric
-      // score comes back without its `passed` verdict. Feature-detected rather than instanceof'd
-      // so no import of ./platform is needed, and specs the caller set themselves always win.
-      const withSpecs = active as { scorerSpecs?: ScorerSpec[] };
-      if (withSpecs.scorerSpecs === undefined) withSpecs.scorerSpecs = this.scorerSpecs;
+    } else {
+      if (this.scorerSpecs && 'scorerSpecs' in active) {
+        // An EXPLICIT transport gets the same retained policy the auto-built one above gets: without
+        // it a caller-supplied PlatformTransport registers policy-less and every replayed numeric
+        // score comes back without its `passed` verdict. Feature-detected rather than instanceof'd
+        // so no import of ./platform is needed, and specs the caller set themselves always win.
+        const withSpecs = active as { scorerSpecs?: ScorerSpec[] };
+        if (withSpecs.scorerSpecs === undefined) withSpecs.scorerSpecs = this.scorerSpecs;
+      }
+      // Same seam for the run's retained identity: fill only what the caller left unset, so a
+      // transport constructed for the re-upload registers under the key/environment the run was
+      // created with instead of the display name + defaults — and values the caller set
+      // themselves always win. `environment` has no unset state (the constructor defaults it),
+      // so a transport still carrying that default is treated as not caller-provided.
+      const withIdentity = active as { evaluationKey?: string | null; environment?: string };
+      if (
+        this.evaluationKey != null &&
+        'evaluationKey' in active &&
+        withIdentity.evaluationKey == null
+      ) {
+        withIdentity.evaluationKey = this.evaluationKey;
+      }
+      if (
+        this.environment != null &&
+        'environment' in active &&
+        (withIdentity.environment == null || withIdentity.environment === 'evaluation')
+      ) {
+        withIdentity.environment = this.environment;
+      }
     }
     const datasetName = this.dataset ? this.dataset.datasetId : '<inline>';
     // Preserve the run's metadata/provenance on re-upload instead of registering with null.

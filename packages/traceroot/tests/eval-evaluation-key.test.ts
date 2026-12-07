@@ -182,4 +182,42 @@ describe('re-upload keeps the identity', () => {
     assert.equal(body.environment, 'evaluation');
     assert.equal(body.client_run_id, result.localRunId);
   });
+
+  it('copies the retained identity onto an explicit transport that left it unset', async () => {
+    // upload(transport) must give a caller-supplied transport the same retained identity the
+    // auto-built one gets — the scorerSpecs seam already works this way.
+    const result = await evaluate({
+      name: 'City lookup',
+      dataset: dataset(),
+      task: echo,
+      scorers: [ok],
+      transport: transport({ environment: 'staging' }),
+      evaluationKey: 'capitals-ci',
+    });
+    calls.length = 0;
+
+    await result.upload(transport());
+
+    const body = registerBody();
+    assert.equal(body.evaluation_key, 'capitals-ci');
+    assert.equal(body.environment, 'staging');
+  });
+
+  it('identity set on an explicit transport wins over the retained one', async () => {
+    const result = await evaluate({
+      name: 'City lookup',
+      dataset: dataset(),
+      task: echo,
+      scorers: [ok],
+      transport: transport({ environment: 'staging' }),
+      evaluationKey: 'capitals-ci',
+    });
+    calls.length = 0;
+
+    await result.upload(transport({ evaluationKey: 'caller-key', environment: 'prod' }));
+
+    const body = registerBody();
+    assert.equal(body.evaluation_key, 'caller-key');
+    assert.equal(body.environment, 'prod');
+  });
 });
