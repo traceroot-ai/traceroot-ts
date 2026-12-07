@@ -113,6 +113,23 @@ describe('FetchSpanExporter', () => {
     assert.equal(exported, true);
   });
 
+  it(
+    'reports FAILED when ingest does not answer within timeoutMillis',
+    { timeout: 2000 },
+    async () => {
+      // A hung ingest: the request settles only when its signal aborts.
+      globalThis.fetch = ((_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+        })) as typeof fetch;
+      const exporter = new FetchSpanExporter({ url: URL, headers: {}, timeoutMillis: 20 });
+
+      const result = await exportOnce(exporter, [makeSpan('story')]);
+
+      assert.equal(result.code, ExportResultCode.FAILED);
+    },
+  );
+
   // workerd's Buffer.utf8Write throws when called with an offset and no length
   // (cloudflare/workerd#6875). protobufjs makes exactly that call for strings of 40+ chars.
   it("serializes 40+ character strings under workerd's utf8Write", () => {

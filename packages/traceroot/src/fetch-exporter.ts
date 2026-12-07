@@ -18,7 +18,14 @@ export function isWorkerd(): boolean {
 export class FetchSpanExporter implements SpanExporter {
   private readonly pending = new Set<Promise<void>>();
 
-  constructor(private readonly opts: { url: string; headers: Record<string, string> }) {
+  constructor(
+    private readonly opts: {
+      url: string;
+      headers: Record<string, string>;
+      /** Abort an export after this long. Defaults to 10s, like OTLPTraceExporter. */
+      timeoutMillis?: number;
+    },
+  ) {
     // workerd's Buffer.utf8Write throws when called with an offset and no length
     // (cloudflare/workerd#6875), which protobufjs does for strings of 40+ chars. Its
     // Uint8Array writer avoids Buffer entirely.
@@ -57,6 +64,7 @@ export class FetchSpanExporter implements SpanExporter {
         'content-encoding': 'gzip',
       },
       body: gzipped,
+      signal: AbortSignal.timeout(this.opts.timeoutMillis ?? 10_000),
     });
     if (!res.ok) throw new Error(`[traceroot] trace export failed: HTTP ${res.status}`);
   }
