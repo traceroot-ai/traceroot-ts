@@ -160,7 +160,7 @@ importers:
         specifier: ^1.40.0
         version: 1.40.0
       protobufjs:
-        specifier: ^7.3.0
+        specifier: ^7.6.5
         version: 7.6.6
     devDependencies:
       '@anthropic-ai/sdk':
