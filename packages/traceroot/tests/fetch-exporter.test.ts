@@ -143,7 +143,11 @@ describe('FetchSpanExporter', () => {
         }
         return realUtf8Write.call(this, str, offset, length);
       };
-      globalThis.fetch = async () => new Response(null, { status: 200 });
+      let body;
+      globalThis.fetch = async (_url, init) => {
+        body = Buffer.from(init.body);
+        return new Response(null, { status: 200 });
+      };
       const { BasicTracerProvider } = require('@opentelemetry/sdk-trace-base');
       const { FetchSpanExporter } = require('./src/fetch-exporter.ts');
       const span = new BasicTracerProvider().getTracer('t').startSpan('story', {
@@ -152,10 +156,13 @@ describe('FetchSpanExporter', () => {
       span.end();
       new FetchSpanExporter({ url: 'https://ingest.test', headers: {} }).export([span], (r) => {
         console.log('CODE:' + r.code + ' ' + (r.error ? r.error.message : ''));
+        const raw = require('node:zlib').gunzipSync(body);
+        console.log('INTACT:' + raw.includes(Buffer.from('x'.repeat(200))));
       });
     `);
     assert.equal(result.status, 0, result.stderr);
     assert.ok(result.stdout.includes('CODE:0'), result.stdout);
+    assert.ok(result.stdout.includes('INTACT:true'), result.stdout);
   });
 });
 
@@ -177,4 +184,29 @@ describe('TraceRoot.initialize() on Cloudflare Workers', () => {
     assert.equal(calls[0].url, URL);
     assert.equal(new Headers(calls[0].init.headers).get('authorization'), 'Bearer k');
   });
+
+  for (const disableBatch of [true, false]) {
+    it(`flush() waits for the in-flight POST (disableBatch: ${disableBatch})`, async () => {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { userAgent: 'Cloudflare-Workers' },
+        configurable: true,
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      stubFetch(async () => {
+        await gate;
+        return new Response(null, { status: 200 });
+      });
+
+      TraceRoot.initialize({ apiKey: 'k', baseUrl: 'https://ingest.test', disableBatch });
+      await observe({ name: 'story' }, async () => 'ok');
+      let flushed = false;
+      const flush = TraceRoot.flush().then(() => (flushed = true));
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(flushed, false, 'flush() resolved before the POST finished');
+
+      release();
+      await flush;
+    });
+  }
 });

@@ -28,7 +28,9 @@ export class FetchSpanExporter implements SpanExporter {
   ) {
     // workerd's Buffer.utf8Write throws when called with an offset and no length
     // (cloudflare/workerd#6875), which protobufjs does for strings of 40+ chars. Its
-    // Uint8Array writer avoids Buffer entirely.
+    // Uint8Array writer avoids Buffer entirely. This is isolate-wide: every protobufjs user
+    // in the Worker gets the Uint8Array writer, which is safe there since Buffer-backed
+    // writes are what break. It runs here, not at module load, so Node is never affected.
     (protobuf.util as { Buffer: unknown }).Buffer = null;
     protobuf.configure();
   }

@@ -411,7 +411,8 @@ export class TraceRoot {
       _resetObserveState();
 
       // Release the global tracer/context/propagation registration so a later
-      // initialize() re-registers cleanly instead of losing to this dead provider.
+      // initialize() re-registers instead of losing to this dead provider (see
+      // disableGlobals() for the one exception on workerd).
       disableGlobals();
     }
   }
@@ -432,14 +433,16 @@ export class TraceRoot {
 /**
  * Release the global tracer, context and propagation registrations. Each on its own:
  * workerd does not implement AsyncLocalStorage.disable(), so context.disable() throws
- * there, and that must not skip the others or replace the error a caller sees.
+ * there, and that must not skip the others or replace the error a caller sees. On workerd
+ * the context manager therefore stays registered, and the next initialize() keeps using
+ * it; it is the same AsyncLocalStorage-based manager, so tracing is unaffected.
  */
 function disableGlobals(): void {
   for (const api of [trace, context, propagation]) {
     try {
       api.disable();
-    } catch {
-      // best effort
+    } catch (err) {
+      diag.debug('[traceroot] could not release a global OpenTelemetry registration', err);
     }
   }
 }
