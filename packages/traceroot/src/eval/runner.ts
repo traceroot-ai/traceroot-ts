@@ -459,6 +459,10 @@ export function writeArtifacts(
     run_id: result.runId,
     created_at: o.createdAt ?? nowIso(),
     evaluation_name: result.name,
+    // The identity the run registered under: a result loaded back from this artifact must
+    // re-upload under the same key/environment, or the retry lands in a different evaluation.
+    evaluation_key: result.evaluationKey,
+    environment: result.environment,
     status: o.status,
     candidate_version: o.candidateVersion,
     run_mode: o.runMode,
@@ -738,6 +742,16 @@ function partialResult(
       runId: run?.runId ?? null,
       candidateVersion,
       dataset,
+      // The identity the run registered under: a key set on an explicit transport wins over the
+      // definition's, as it does in the engine's registration seam.
+      evaluationKey:
+        (evaluation.transport as { evaluationKey?: string | null } | undefined)?.evaluationKey ??
+        evaluation.evaluationKey ??
+        null,
+      environment:
+        (evaluation.transport as { environment?: string } | undefined)?.environment ??
+        evaluation.environment ??
+        'evaluation',
     },
   );
 }

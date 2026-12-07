@@ -246,6 +246,8 @@ export interface EvalRunResultInit {
   metadata?: Record<string, unknown> | null;
   scorerSpecs?: ScorerSpec[] | null;
   emittedMetrics?: Record<string, string[]> | null;
+  evaluationKey?: string | null;
+  environment?: string | null;
 }
 
 /** The full, immutable result of an evaluation run. */
@@ -268,6 +270,13 @@ export class EvalRunResult {
   // upload() re-declares it on finishRun (else a re-upload omits the manifest the platform keys
   // each emitted metric's owner on).
   emittedMetrics: Record<string, string[]> | null;
+  // The evaluation identity the run registered under, captured at run time. The platform resolves
+  // `evaluation_key` BEFORE looking up `client_run_id` within that evaluation, so a re-upload that
+  // fell back to the display name + default environment would put the retry into a DIFFERENT
+  // evaluation history. null on an older artifact falls back to the pre-existing behavior (name as
+  // key, the "evaluation" environment).
+  evaluationKey: string | null;
+  environment: string | null;
 
   constructor(init: EvalRunResultInit) {
     this.name = init.name;
@@ -281,6 +290,8 @@ export class EvalRunResult {
     this.metadata = init.metadata ?? null;
     this.scorerSpecs = init.scorerSpecs ?? null;
     this.emittedMetrics = init.emittedMetrics ?? null;
+    this.evaluationKey = init.evaluationKey ?? null;
+    this.environment = init.environment ?? null;
   }
 
   // --- inspection ---
@@ -356,6 +367,8 @@ export class EvalRunResult {
       metadata: this.metadata,
       scorer_specs: this.scorerSpecs,
       emitted_metrics: this.emittedMetrics,
+      evaluation_key: this.evaluationKey,
+      environment: this.environment,
     };
   }
 
@@ -386,6 +399,8 @@ export class EvalRunResult {
       metadata: d.metadata ?? null,
       scorerSpecs: d.scorer_specs ?? null,
       emittedMetrics: d.emitted_metrics ?? null,
+      evaluationKey: d.evaluation_key ?? null,
+      environment: d.environment ?? null,
     });
   }
 
@@ -428,6 +443,8 @@ export class EvalRunResult {
         : null,
       runId: d.run_id ?? null,
       metadata: d.metadata ?? null,
+      evaluationKey: d.evaluation_key ?? null,
+      environment: d.environment ?? null,
     });
   }
 
@@ -468,6 +485,12 @@ export class EvalRunResult {
         // per-score `passed` matches the original run instead of registering policy-less. null (an
         // older/loaded run without specs) falls back to names.
         scorerSpecs: this.scorerSpecs ?? undefined,
+        // Re-register under the identity the run was created with (captured at run time): the
+        // platform resolves evaluation_key before the client_run_id lookup, so falling back to the
+        // display name + default environment would file the retry under a different evaluation.
+        // null (an older artifact) keeps the prior fallback.
+        evaluationKey: this.evaluationKey,
+        environment: this.environment ?? 'evaluation',
       });
     } else if (this.scorerSpecs && 'scorerSpecs' in active) {
       // An EXPLICIT transport gets the same retained policy the auto-built one above gets: without
@@ -556,6 +579,8 @@ export interface MakeRunResultOptions {
   metadata?: Record<string, unknown> | null;
   scorerSpecs?: ScorerSpec[] | null;
   emittedMetrics?: Record<string, string[]> | null;
+  evaluationKey?: string | null;
+  environment?: string | null;
 }
 
 /** Build an EvalRunResult (computes the score summary). */

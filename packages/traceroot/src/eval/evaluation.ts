@@ -24,6 +24,9 @@ export class Evaluation {
   readonly candidateVersion?: string;
   readonly scorers: EvaluateOptions['scorers'];
   readonly select?: (c: import('./types').EvalCase) => boolean;
+  readonly environment?: string;
+  readonly evaluationKey?: string;
+  readonly transport: EvaluateOptions['transport'];
 
   /** `local: true` and an explicit `transport` are a contradiction, wherever they meet: the
    *  constructor, or a run() override merged onto a definition that validated cleanly. */
@@ -48,6 +51,9 @@ export class Evaluation {
     this.candidateVersion = rest.candidateVersion;
     this.scorers = rest.scorers;
     this.select = rest.select;
+    this.environment = rest.environment;
+    this.evaluationKey = rest.evaluationKey;
+    this.transport = rest.transport;
   }
 
   run(overrides: Partial<EvaluateOptions> = {}): Promise<EvalRunResult> {

@@ -89,6 +89,35 @@ describe('EvalRunResult.toJSON', () => {
     assert.equal(reloaded.uploadState.failedResultCount, 3);
   });
 
+  it('evaluation identity round-trips', () => {
+    // evaluation_key/environment ride the artifact so a re-upload registers under the identity
+    // the run was created with (the platform resolves the key before client_run_id).
+    const run = makeRunResult(
+      'City lookup',
+      [],
+      { status: 'uploaded', dashboardUrl: null },
+      { evaluationKey: 'capitals-ci', environment: 'staging' },
+    );
+    const reloaded = EvalRunResult.fromJSON(JSON.parse(JSON.stringify(run.toJSON())));
+    assert.equal(reloaded.evaluationKey, 'capitals-ci');
+    assert.equal(reloaded.environment, 'staging');
+  });
+
+  it('an artifact without identity loads null', () => {
+    // An artifact written before these fields existed must still load; upload() then keeps the
+    // pre-existing fallback (name as key, "evaluation" environment).
+    const run = makeRunResult('r', [item('a', [{ name: 'acc', value: 1 }])], {
+      status: 'uploaded',
+      dashboardUrl: null,
+    });
+    const json = run.toJSON() as any;
+    delete json.evaluation_key;
+    delete json.environment;
+    const reloaded = EvalRunResult.fromJSON(json);
+    assert.equal(reloaded.evaluationKey, null);
+    assert.equal(reloaded.environment, null);
+  });
+
   it('a non-finite score round-trips as non-finite, not null or categorical', () => {
     // JSON.stringify turns a raw NaN into null; a scorer failure would then reload as a null/
     // categorical score and re-upload as a legitimate metric. It must restore AS non-finite —
