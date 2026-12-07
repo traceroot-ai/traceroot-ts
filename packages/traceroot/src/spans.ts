@@ -117,12 +117,8 @@ export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): S
     // and can await a dynamic import), startSpan() is synchronous, so it must init
     // BEFORE creating the span or the first span would be dropped. initialize() is
     // synchronous and safe to call repeatedly.
-    if (
-      process.env['TRACEROOT_API_KEY'] &&
-      !TraceRoot.isInitialized() &&
-      !_isGlobalAutoInitSuppressed()
-    ) {
-      TraceRoot.initialize();
+    if (process.env['TRACEROOT_API_KEY'] && !_isGlobalAutoInitSuppressed()) {
+      TraceRoot._autoInitialize();
     }
     _tracer ??= trace.getTracer('traceroot-ts');
     tracer = _tracer;

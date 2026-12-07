@@ -38,7 +38,8 @@ function isAsyncGeneratorFunction(fn: unknown): boolean {
  * - If fn is an async generator function, the span stays open until the generator is
  *   exhausted and all yielded items are collected as output.
  * - Nested calls automatically become child spans via AsyncLocalStorage context propagation.
- * - Works as a no-op if traceroot is not initialized. Auto-initializes if TRACEROOT_API_KEY is set.
+ * - Works as a no-op if traceroot is not initialized. Auto-initializes if TRACEROOT_API_KEY is set,
+ *   unless initialize({ enabled: false }) was called.
  *
  * @example
  * // Auto-capture args as input, return value as output:
@@ -94,7 +95,7 @@ async function _observeRegular<A extends unknown[], T>(
 ): Promise<T> {
   if (process.env['TRACEROOT_API_KEY'] && !_isGlobalAutoInitSuppressed()) {
     const { TraceRoot } = await import('./traceroot');
-    if (!TraceRoot.isInitialized()) TraceRoot.initialize();
+    TraceRoot._autoInitialize();
   }
   _tracer ??= trace.getTracer('traceroot-ts');
   const tracer = _tracer;
@@ -183,7 +184,7 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
 ): AsyncGenerator<T> {
   if (process.env['TRACEROOT_API_KEY'] && !_isGlobalAutoInitSuppressed()) {
     const { TraceRoot } = await import('./traceroot');
-    if (!TraceRoot.isInitialized()) TraceRoot.initialize();
+    TraceRoot._autoInitialize();
   }
   _tracer ??= trace.getTracer('traceroot-ts');
   const tracer = _tracer;

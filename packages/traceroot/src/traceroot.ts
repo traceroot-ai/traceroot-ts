@@ -37,6 +37,8 @@ import { assertValidProjectId, _resetProjectIdState } from './project-id';
 const DEFAULT_BASE_URL = 'https://app.traceroot.ai';
 
 let _isInitialized = false;
+// Set by initialize({ enabled: false }), so a traced call does not start the SDK after it.
+let _autoInitDisabled = false;
 let _tracingActive = false;
 let _provider: NodeTracerProvider | undefined;
 // Flushed after the provider: the batch processor's flush does not wait for an export in flight.
@@ -174,6 +176,8 @@ export class TraceRoot {
 
   static initialize(options: InitializeOptions = {}): void {
     const enabled = options.enabled ?? process.env['TRACEROOT_ENABLED'] !== 'false';
+    // Only the option counts: TRACEROOT_ENABLED is read again on every automatic start.
+    _autoInitDisabled = !(options.enabled ?? true);
     // Kept even with tracing disabled: eval uploads can still run on ambient credentials.
     if (!_isInitialized) _redact = options.redact;
     if (!enabled) {
@@ -380,6 +384,12 @@ export class TraceRoot {
     });
   }
 
+  /** @internal Start the SDK for a traced call, unless the caller turned tracing off with
+   *  initialize({ enabled: false }). Every automatic start goes through here. */
+  static _autoInitialize(): void {
+    if (!_isInitialized && !_autoInitDisabled) TraceRoot.initialize();
+  }
+
   /**
    * Flush buffered spans to the exporter. In batched mode (the default) this rejects
    * if an in-flight export failed (e.g. the ingest route returned an error status) —
@@ -433,6 +443,7 @@ export class TraceRoot {
 /** @internal */
 export function _resetForTesting(): void {
   _isInitialized = false;
+  _autoInitDisabled = false;
   _redact = undefined;
   _tracingActive = false;
   _provider = undefined;
