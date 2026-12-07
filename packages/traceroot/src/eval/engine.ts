@@ -15,7 +15,8 @@ import {
 } from '../spans';
 import type { Tracer } from '@opentelemetry/api';
 import { context, ROOT_CONTEXT } from '@opentelemetry/api';
-import { suppressTracing } from '@opentelemetry/core';
+import { suppressTracing, unsuppressTracing } from '@opentelemetry/core';
+import { runAsEval } from '../local-eval';
 import { evalTracer } from './tracer';
 import { Dataset, DatasetSnapshot, DeferredScore, EvalCase, Score, ScorerContext } from './types';
 import {
@@ -86,8 +87,19 @@ export interface EvaluateOptions {
   onCaseStart?: (c: EvalCase) => void;
   onCaseComplete?: (item: EvalItemResult, durationMs: number) => void;
   /** Cooperative cancellation: when aborted, no further cases start and the run finishes
-   *  terminally (incomplete) so callers can finalize a partial result (e.g. SIGINT). */
+   *  terminally (incomplete) so callers can finalize a partial result (e.g. SIGINT). Cases
+   *  already running get {@link CANCEL_DRAIN_MS} to settle; any still running then are left out,
+   *  except a result already sent and waiting on its acknowledgement, which is kept and counted
+   *  in `UploadState.unconfirmedResultCount`. Closing the run gets what is left of
+   *  {@link CANCEL_SAVE_MS}; one not acknowledged by then is left, with
+   *  `UploadState.closeConfirmed` false. A signal that arrives once the cases are done, while the
+   *  run is closing, leaves the run's status as the close asked for it: the close gets
+   *  {@link CANCEL_SAVE_MS} from the signal, and one not acknowledged by then is left the same way. */
   signal?: AbortSignal;
+  /** Internal hook the runner aborts on a repeated signal, after `signal`: save the run now. It
+   *  stops waiting for the cases still running at once, keeping a result already sent as above,
+   *  and closing the run gets at most {@link SAVE_NOW_CLOSE_MS} from then. */
+  saveNow?: AbortSignal;
 }
 
 interface RunIdentity {
@@ -111,6 +123,39 @@ export const LOCAL_AND_TRANSPORT =
 const INLINE_DATASET = '<inline>';
 const EVAL_ATTR_CONTRACT_VERSION = '1';
 const ZERO_TRACE_ID = /^0+$/;
+
+/**
+ * How long a cancelled run waits for the cases already running before it is finalized without
+ * them. A promise can't be cancelled, so a case awaiting a stream that went silent would otherwise
+ * keep the run from ever finishing. traceroot-cli kills the runner 10 s after Ctrl+C: the first
+ * half lets ordinary in-flight calls finish, and {@link CANCEL_SAVE_MS} bounds what follows.
+ */
+export const CANCEL_DRAIN_MS = 5_000;
+
+/**
+ * How long after its signal a cancelled run is saved, at the latest. The runner writes the run
+ * file and cases file once the run is finalized: after the drain, and after closing an uploaded
+ * run as incomplete, which gets what the drain left of this. The last 2 s of traceroot-cli's 10
+ * are for writing the files, flushing spans and exiting.
+ */
+export const CANCEL_SAVE_MS = 8_000;
+
+/**
+ * How long closing a run may still take once a repeated signal says to save it now (see
+ * EvaluateOptions.saveNow). traceroot-cli kills the runner 2 s after a second Ctrl+C: the rest is
+ * for writing the run file and cases file.
+ */
+export const SAVE_NOW_CLOSE_MS = 1_000;
+
+/** What a run shares with its cases about a cancellation's drain (see CANCEL_DRAIN_MS). */
+interface Drain {
+  /** Set once a cancelled run stops waiting for the cases still running. From then on the run is
+   *  finalized without them, so one that settles later records nothing. */
+  abandoned: boolean;
+  /** Results computed and being uploaded, by case, until their upload settles. TraceRoot may have
+   *  saved one before it replies, so a drain that runs out keeps them rather than dropping them. */
+  unacknowledged: Map<EvalCase, EvalItemResult>;
+}
 
 function fmtError(err: unknown): string {
   return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
@@ -235,6 +280,43 @@ async function runBounded<T>(
   return results;
 }
 
+/**
+ * `work` once it settles, or null if `signal` aborts and `work` is still pending `drainMs` later,
+ * or `saveNowMs` after `saveNow` aborts too, if that is sooner. `work` keeps running after a null;
+ * racing it leaves a handler on it, so a later rejection is not unhandled.
+ */
+function drainOnAbort<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  drainMs: number,
+  saveNow?: AbortSignal,
+  saveNowMs = 0,
+): Promise<T | null> {
+  if (signal === undefined) return work;
+  let drain!: (value: null) => void;
+  const drained = new Promise<null>((resolve) => (drain = resolve));
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const drainIn = (ms: number): void => {
+    timers.push(setTimeout(() => drain(null), ms));
+  };
+  const onAbort = (): void => {
+    drainIn(drainMs);
+    if (saveNow?.aborted) drainIn(saveNowMs);
+  };
+  // saveNow counts only once signal has aborted too.
+  const onSaveNow = (): void => {
+    if (signal.aborted) drainIn(saveNowMs);
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener('abort', onAbort, { once: true });
+  if (saveNow?.aborted === false) saveNow.addEventListener('abort', onSaveNow, { once: true });
+  return Promise.race([work, drained]).finally(() => {
+    timers.forEach(clearTimeout);
+    signal.removeEventListener('abort', onAbort);
+    saveNow?.removeEventListener('abort', onSaveNow);
+  });
+}
+
 function setSpanAttr(
   span: Span,
   key: string,
@@ -294,8 +376,9 @@ export class CancelledError extends Error {
   localRunId?: string;
   runId?: string | null;
   uploadState?: UploadState;
-  /** Set only when finalizing the cancelled run ALSO failed — the cancellation stays the error,
-   *  the finalization failure rides along (the run may still be 'running' on the platform). */
+  /** Set only when finalizing the cancelled run ALSO failed, or wasn't acknowledged within
+   *  {@link CANCEL_SAVE_MS} — the cancellation stays the error, the finalization failure rides
+   *  along (the run may still be 'running' on the platform). */
   completionError?: unknown;
 }
 
@@ -318,6 +401,64 @@ async function withTimeout<T>(p: Promise<T>, timeout?: number, deadline?: number
   }
 }
 
+/**
+ * Records when `signal` aborts, from the moment it is called: `at()` is the performance.now() of
+ * the abort, or undefined before it. `stop()` detaches it. Its own function, so a listener left on
+ * the signal by a run whose setup threw holds nothing of that run.
+ */
+function abortClock(signal: AbortSignal | undefined): {
+  at: () => number | undefined;
+  stop: () => void;
+} {
+  let abortedAt: number | undefined;
+  const mark = (): void => {
+    abortedAt = performance.now();
+  };
+  if (signal?.aborted) mark();
+  else signal?.addEventListener('abort', mark, { once: true });
+  return { at: () => abortedAt, stop: () => signal?.removeEventListener('abort', mark) };
+}
+
+/**
+ * Close a cancelled run within `ms`, and within {@link SAVE_NOW_CLOSE_MS} of `saveNow` aborting if
+ * that is sooner. The transport is told the bound, and the run stops waiting once it is up whether
+ * the transport keeps to it or not. Throws if the close isn't acknowledged.
+ */
+async function closeWithin(
+  transport: EvalTransport,
+  run: RunHandle,
+  status: string | null,
+  emitted: Record<string, string[]>,
+  ms: number,
+  saveNow?: AbortSignal,
+): Promise<UploadState> {
+  const startedAt = performance.now();
+  const bound = saveNow?.aborted ? Math.min(ms, SAVE_NOW_CLOSE_MS) : ms;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  let expire!: () => void;
+  const expired = new Promise<never>((_resolve, reject) => {
+    expire = () => {
+      const waited = Math.round(performance.now() - startedAt);
+      reject(new Error(`closing the run was not acknowledged within ${waited} ms`));
+    };
+  });
+  timers.push(setTimeout(expire, bound));
+  // A repeated signal while the close waits leaves it SAVE_NOW_CLOSE_MS from then.
+  const onSaveNow = (): void => {
+    timers.push(setTimeout(expire, SAVE_NOW_CLOSE_MS));
+  };
+  saveNow?.addEventListener('abort', onSaveNow, { once: true });
+  try {
+    return await Promise.race([
+      transport.finishRun(run, status, emitted, { timeoutMs: bound }),
+      expired,
+    ]);
+  } finally {
+    timers.forEach(clearTimeout);
+    saveNow?.removeEventListener('abort', onSaveNow);
+  }
+}
+
 async function runCase(
   evalCase: EvalCase,
   task: TaskFn,
@@ -331,13 +472,17 @@ async function runCase(
   onCaseComplete?: (item: EvalItemResult, durationMs: number) => void,
   emittedOwnership?: Map<string, Set<string>>,
   droppedResults?: string[],
-): Promise<EvalItemResult> {
+  drain?: Drain,
+): Promise<EvalItemResult | null> {
   onCaseStart?.(evalCase);
   try {
     await transport.registerItem(run, evalCase);
   } catch {
     // reporting is best-effort; a transport blip must not drop the case
   }
+  // A cancelled run that stopped waiting while this case registered was finalized without it: its
+  // task must not start now.
+  if (drain?.abandoned) return null;
 
   const startedAt = performance.now();
   // Detach from any ambient span (e.g. evaluate() called inside an @observe'd function)
@@ -403,6 +548,9 @@ async function runCase(
         };
         try {
           for (const scorer of scorers) {
+            // A cancelled run that stopped waiting for this case was finalized without it: nothing
+            // reads a score from now on, and a scorer can make paid calls.
+            if (drain?.abandoned) break;
             // The DECLARED name (same resolver the manifest uses) — the emitted Score, the
             // ownership key and the registered definition must agree or the platform drops the
             // metric's policy.
@@ -492,15 +640,23 @@ async function runCase(
   } finally {
     root.end();
   }
+  // A cancelled run that stopped waiting for this case was finalized without it: recording it now
+  // would add a result to a closed run and report a case after the run's last event.
+  if (drain?.abandoned) return result;
+  drain?.unacknowledged.set(evalCase, result);
   try {
     await transport.recordItemResult(run, result);
-    await transport.recordScores(run, result.caseId, result.scores);
+    // A run that stopped waiting while the result was sent is closed by now: no scores for it.
+    if (!drain?.abandoned) await transport.recordScores(run, result.caseId, result.scores);
   } catch (err) {
     // Reporting is best-effort; the computed result is still returned. But a dropped result must
     // not be invisible — it is counted onto the run's upload state, so a run that completes
     // "uploaded" with missing results can be told apart from a clean one.
     droppedResults?.push(fmtError(err));
   }
+  drain?.unacknowledged.delete(evalCase);
+  // A run that stopped waiting during the upload already kept this result as unconfirmed.
+  if (drain?.abandoned) return result;
   onCaseComplete?.(result, result.durationMs ?? 0);
   return result;
 }
@@ -647,79 +803,93 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
   // local artifact.
   const runMetadata = collectRunProvenance(options.metadata, { detectDirty: false });
 
-  // Cloud-only by default: an explicit transport wins; otherwise build a reporting transport
-  // from credentials + a synced dataset.
+  // CANCEL_SAVE_MS counts from when the run sees its signal abort. Started before the dataset
+  // publish and the run's registration, so a signal during either counts from when it arrived.
+  const aborted = abortClock(options.signal);
+
+  const specs = describeScorers(scorers);
   let active: EvalTransport;
-  if (local) {
-    // local: true IS transport: new FakeTransport(), spelled as intent rather than as a class the
-    // user has to import: the run executes in full and records itself in memory, but nothing
-    // leaves the process. Selected ahead of the auto path so it also short-circuits the
-    // auto-publish below — a local run needs no credentials and versions no dataset, even one
-    // that is already synced.
-    active = new FakeTransport();
-  } else if (transport !== undefined) {
-    active = transport;
-  } else {
-    // Auto-provision a locally-authored, unsynced Dataset: publish it once so the run has a
-    // server-side version to attach to -- the user never writes a manual "sync then run" step.
-    // Idempotent: unchanged content reuses the
-    // current version. Only for a local Dataset with credentials; an explicit datasetId or an
-    // explicit transport skip this.
-    //
-    // A dataset that IS pinned republishes only once it has drifted from the version it is pinned
-    // to. A Dataset is mutable and evaluate() is re-runnable, so pinning the version from a
-    // previous run (or from the pull) would attribute the cases this run actually scored to
-    // content that never contained them.
-    if (data instanceof Dataset && options.datasetId === undefined) {
-      const { apiKey } = TraceRoot.resolveCredentials();
-      if (apiKey && (data.datasetVersionId === undefined || pinnedContentChanged(data))) {
-        await autoPublish(data);
+  let evalSpanTracer: ReturnType<typeof evalTracer>;
+  let localRunId: string;
+  let run: RunHandle;
+  // The case-execution finally below detaches the clock. A step before it that throws (the
+  // dataset publish, a run with no transport, the registration) detaches it here instead.
+  try {
+    // Cloud-only by default: an explicit transport wins; otherwise build a reporting transport
+    // from credentials + a synced dataset.
+    if (local) {
+      // local: true IS transport: new FakeTransport(), spelled as intent rather than as a class the
+      // user has to import: the run executes in full and records itself in memory, but nothing
+      // leaves the process. Selected ahead of the auto path so it also short-circuits the
+      // auto-publish below — a local run needs no credentials and versions no dataset, even one
+      // that is already synced.
+      active = new FakeTransport();
+    } else if (transport !== undefined) {
+      active = transport;
+    } else {
+      // Auto-provision a locally-authored, unsynced Dataset: publish it once so the run has a
+      // server-side version to attach to -- the user never writes a manual "sync then run" step.
+      // Idempotent: unchanged content reuses the
+      // current version. Only for a local Dataset with credentials; an explicit datasetId or an
+      // explicit transport skip this.
+      //
+      // A dataset that IS pinned republishes only once it has drifted from the version it is pinned
+      // to. A Dataset is mutable and evaluate() is re-runnable, so pinning the version from a
+      // previous run (or from the pull) would attribute the cases this run actually scored to
+      // content that never contained them.
+      if (data instanceof Dataset && options.datasetId === undefined) {
+        const { apiKey } = TraceRoot.resolveCredentials();
+        if (apiKey && (data.datasetVersionId === undefined || pinnedContentChanged(data))) {
+          await autoPublish(data);
+        }
       }
-    }
-    const auto = autoTransport(data, options.datasetId, scorers, candidateVersion, environment);
-    if (auto === null) {
-      // autoTransport returns null for two unrelated reasons; saying "no credentials" for both
-      // misdirects a user who HAS a key but passed inline cases or an unsynced dataset.
-      if (TraceRoot.resolveCredentials().apiKey) {
+      const auto = autoTransport(data, options.datasetId, scorers, candidateVersion, environment);
+      if (auto === null) {
+        // autoTransport returns null for two unrelated reasons; saying "no credentials" for both
+        // misdirects a user who HAS a key but passed inline cases or an unsynced dataset.
+        if (TraceRoot.resolveCredentials().apiKey) {
+          throw new Error(
+            'evaluate() reports to the traceroot platform, but this run has no synced dataset to ' +
+              'report against. Pass a Dataset that was pulled or pushed (pullDataset(...) / ' +
+              'Dataset.push(...)), or pass datasetId, or pass local: true to run without ' +
+              'reporting.',
+          );
+        }
         throw new Error(
-          'evaluate() reports to the TraceRoot platform, but this run has no synced dataset to ' +
-            'report against. Pass a Dataset that was pulled or pushed (pullDataset(...) / ' +
-            'Dataset.push(...)), or pass datasetId, or pass local: true to run without ' +
-            'reporting.',
+          'evaluate() reports to the traceroot platform, but no credentials were found. Set ' +
+            'TRACEROOT_API_KEY (initialize traceroot or set the env var), or pass local: true to ' +
+            'run without reporting.',
         );
       }
-      throw new Error(
-        'evaluate() reports to the TraceRoot platform, but no credentials were found. Set ' +
-          'TRACEROOT_API_KEY (initialize traceroot or set the env var), or pass local: true to ' +
-          'run without reporting.',
-      );
+      // A reported run records every score with a per-metric `passed`; no overall run-level pass/fail
+      // is invented (there is no headline metric).
+      active = auto;
     }
-    // A reported run records every score with a per-metric `passed`; no overall run-level pass/fail
-    // is invented (there is no headline metric).
-    active = auto;
-  }
 
-  // Forward scorer comparison metadata to a transport that accepts specs (before createRun).
-  const specs = describeScorers(scorers);
-  if ('scorerSpecs' in active && (active as PlatformTransport).scorerSpecs === undefined) {
-    (active as PlatformTransport).scorerSpecs = specs;
-  }
-  // Same seam for the evaluation's stable identity: fill it only when the transport has the field
-  // and nothing has set it, so a transport constructed with an explicit key keeps it.
-  if (
-    options.evaluationKey !== undefined &&
-    'evaluationKey' in active &&
-    (active as PlatformTransport).evaluationKey == null
-  ) {
-    (active as PlatformTransport).evaluationKey = options.evaluationKey;
-  }
+    // Forward scorer comparison metadata to a transport that accepts specs (before createRun).
+    if ('scorerSpecs' in active && (active as PlatformTransport).scorerSpecs === undefined) {
+      (active as PlatformTransport).scorerSpecs = specs;
+    }
+    // Same seam for the evaluation's stable identity: fill it only when the transport has the field
+    // and nothing has set it, so a transport constructed with an explicit key keeps it.
+    if (
+      options.evaluationKey !== undefined &&
+      'evaluationKey' in active &&
+      (active as PlatformTransport).evaluationKey == null
+    ) {
+      (active as PlatformTransport).evaluationKey = options.evaluationKey;
+    }
 
-  // A reported run's structural spans export and are linked to its results. A local run gets a
-  // non-exporting tracer: the span tree carries the case input and the task output as span I/O, so
-  // exporting it would send off-process exactly the payloads `local: true` promises to keep in.
-  const evalSpanTracer = evalTracer(local);
-  const localRunId = newRunId();
-  const run = await active.createRun(name, datasetName, runMetadata ?? null, localRunId);
+    // A reported run's structural spans export and are linked to its results. A local run gets a
+    // non-exporting tracer: the span tree carries the case input and the task output as span I/O, so
+    // exporting it would send off-process exactly the payloads `local: true` promises to keep in.
+    evalSpanTracer = evalTracer(local);
+    localRunId = newRunId();
+    run = await active.createRun(name, datasetName, runMetadata ?? null, localRunId);
+  } catch (err) {
+    aborted.stop();
+    throw err;
+  }
 
   const identity: RunIdentity = {
     name,
@@ -759,6 +929,8 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
   // Per-case result POSTs the transport dropped (best-effort reporting), surfaced on the upload
   // state so a green run with silently-missing results is detectable.
   const droppedResults: string[] = [];
+  // Results a cancelled run kept although TraceRoot hadn't acknowledged their upload (see Drain).
+  let unconfirmedResults = 0;
   let bodyFailed = false;
   let bodyError: unknown;
   // A finalization failure on a CANCELLED run: kept, not thrown, so the cancellation survives.
@@ -773,15 +945,18 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
   // The lazy-init guard below is still needed for the case where no provider exists yet: a
   // suppressed context does not stop startSpan()/observe() from BOOTING the exporting provider,
   // so keep stopping that. Released in the finally (balanced, nestable via the depth counter). A
+  // case a cancelled run stopped waiting for is still marked local by runAsEval below, so it can't
+  // bring up the provider after that, or export through one something else brought up. A
   // reported run wants the global provider, so it is not suppressed.
   if (local) {
     _pushSuppressGlobalAutoInit();
   }
+  const drain: Drain = { abandoned: false, unacknowledged: new Map() };
   const runCases = () =>
     runBounded<EvalItemResult | null>(cases.length, maxConcurrency, (i) => {
-      // Cooperative cancellation: once aborted, workers stop pulling NEW cases (return a skip),
-      // but already-running cases are still awaited by runBounded — so every case that began
-      // finishes recording before we finish the run below (no lost in-flight results).
+      // Cooperative cancellation: once aborted, workers stop pulling NEW cases (return a skip).
+      // Cases already running are awaited for up to CANCEL_DRAIN_MS below, so one that settles in
+      // that time still finishes recording before the run is finished.
       if (options.signal?.aborted) {
         cancelled = true;
         return Promise.resolve(null);
@@ -799,16 +974,36 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
         onCaseComplete,
         emittedOwnership,
         droppedResults,
+        drain,
       );
     });
   try {
     // Scope suppression to exactly the case-execution phase of a local run: spans created under
     // this context (and their auto-instrumented descendants) are non-recording, so they never
     // forward to the exporter — including late spans whose .end() fires after the run returns.
-    const raw = local
-      ? await context.with(suppressTracing(context.active()), runCases)
-      : await runCases();
-    itemResults = raw.filter((r): r is EvalItemResult => r !== null);
+    // A reported run's cases are explicitly unsuppressed, as its roots already are (they start on
+    // ROOT_CONTEXT): one started inside a local run's case would otherwise inherit that run's
+    // suppression once a context manager carries it (the app initialized tracing first), and only
+    // its roots would export.
+    const work = local
+      ? context.with(suppressTracing(context.active()), () => runAsEval(true, runCases))
+      : context.with(unsuppressTracing(context.active()), () => runAsEval(false, runCases));
+    // A repeated signal (saveNow) ends the drain at once.
+    const raw = await drainOnAbort(work, options.signal, CANCEL_DRAIN_MS, options.saveNow);
+    if (raw === null) {
+      // Cancelled, and a case was still running when the drain ran out. The cases that completed
+      // reached the caller through onCaseComplete; Python leaves a cancelled in-flight case out
+      // the same way, rather than recording it as errored.
+      drain.abandoned = true;
+      // But a result already sent may be saved on TraceRoot, its reply just late: keep it, and say
+      // its upload is unconfirmed, rather than save fewer cases here than TraceRoot shows.
+      unconfirmedResults = drain.unacknowledged.size;
+      for (const result of drain.unacknowledged.values()) {
+        onCaseComplete?.(result, result.durationMs ?? 0);
+      }
+    } else {
+      itemResults = raw.filter((r): r is EvalItemResult => r !== null);
+    }
     // If every case was already in flight when the abort arrived, no worker pulled a new case, so
     // the flag above never flipped — re-check the signal after runBounded settles so an
     // in-flight-only cancellation still finalizes as incomplete and raises CancelledError.
@@ -818,16 +1013,18 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     bodyError = err;
     throw err;
   } finally {
+    aborted.stop();
     if (local) {
       _popSuppressGlobalAutoInit();
     }
     reporter?.finish();
     // Finish the run inside finally so a mid-run failure never leaves it open on the backend.
     // A cancelled run closes 'incomplete', so a registered run is never left orphaned in 'running'.
-    // Runs AFTER all in-flight cases above have settled. Completion is the LAST thing to run, so
-    // it must never become the story: if the run already failed, the original error keeps
-    // propagating and the completion failure rides along on it (it used to REPLACE the real
-    // cause — a /complete 400 buried the actual exception).
+    // Runs AFTER the in-flight cases above have settled, or once a cancelled run's drain ran out
+    // without them. Completion is the LAST thing to run, so it must never become the story: if
+    // the run already failed, the original error keeps propagating and the completion failure
+    // rides along on it (it used to REPLACE the real cause — a /complete 400 buried the actual
+    // exception).
     // A run whose body did not get through its cases is INCOMPLETE, whatever stopped it — an
     // abort, or anything that threw out of the case loop. Left to derive its own status the
     // transport would report 'completed' for an evaluation that scored two cases out of five. An
@@ -836,20 +1033,56 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     const status = cancelled || bodyFailed ? 'incomplete' : null;
     const emitted: Record<string, string[]> = {};
     for (const [def, metrics] of emittedOwnership) emitted[def] = [...metrics].sort();
+    // What is left of CANCEL_SAVE_MS: all of it while the signal hasn't aborted.
+    const saveTimeLeft = Math.max(
+      0,
+      (aborted.at() ?? performance.now()) + CANCEL_SAVE_MS - performance.now(),
+    );
+    // A run saved with the cases it completed although TraceRoot didn't confirm its close.
+    const unconfirmedClose = (): UploadState => ({
+      status: 'uploaded',
+      dashboardUrl: null,
+      failedResultCount: droppedResults.length,
+      unconfirmedResultCount: unconfirmedResults,
+      closeConfirmed: false,
+    });
     try {
-      uploadState = {
-        ...(await active.finishRun(run, status, emitted)),
-        failedResultCount: droppedResults.length,
-      };
+      // A cancelled run's close gets what is left of CANCEL_SAVE_MS, so the run is saved in time
+      // whatever TraceRoot does. Any other run's close is unbounded beyond the transport's own
+      // until a signal arrives while it waits: the run then stops waiting once what is left of
+      // CANCEL_SAVE_MS runs out (null), and is saved whatever the close does, with the status its
+      // close asked for. A repeated signal (saveNow) leaves either close SAVE_NOW_CLOSE_MS at most.
+      const closed = await (cancelled
+        ? closeWithin(active, run, status, emitted, saveTimeLeft, options.saveNow)
+        : drainOnAbort(
+            active.finishRun(run, status, emitted),
+            options.signal,
+            saveTimeLeft,
+            options.saveNow,
+            SAVE_NOW_CLOSE_MS,
+          ));
+      uploadState =
+        closed === null
+          ? unconfirmedClose()
+          : {
+              ...closed,
+              failedResultCount: droppedResults.length,
+              unconfirmedResultCount: unconfirmedResults,
+              closeConfirmed: true,
+            };
     } catch (completionErr) {
       if (bodyFailed) {
         attachCompletionFailure(bodyError, completionErr);
-      } else if (cancelled) {
+      } else if (cancelled || options.signal?.aborted) {
         // Cancellation is the caller's story (Ctrl-C is not a backend fault) and it is what this
         // path documents raising. An EvalCompletionError thrown here would REPLACE that identity,
         // leaving an aborted run indistinguishable from a broken backend — so remember the
         // failure and let the CancelledError below carry it as secondary context.
-        cancelCompletionError = completionErr;
+        if (cancelled) cancelCompletionError = completionErr;
+        // The run is still saved with the cases it completed, saying its close wasn't confirmed.
+        // So is a run a signal reached while it was closing: once the signal has arrived, the run
+        // is saved in time whatever the close does.
+        uploadState = unconfirmedClose();
       } else {
         // The run itself succeeded: one clear error naming the completion failure, with the
         // transport error carried as data rather than chained into a cause chain.
@@ -871,8 +1104,9 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     err.localRunId = localRunId;
     err.runId = active.runId ?? null;
     err.uploadState = uploadState;
-    // Undefined unless finalization ALSO failed (uploadState is then unset): the run may still be
-    // 'running' on the platform, and that is worth handing back with the cancellation.
+    // Undefined unless closing the run failed or wasn't acknowledged in time (closeConfirmed is
+    // then false): the run may still be 'running' on the platform, and that is worth handing back
+    // with the cancellation.
     if (cancelCompletionError !== undefined) err.completionError = cancelCompletionError;
     throw err;
   }

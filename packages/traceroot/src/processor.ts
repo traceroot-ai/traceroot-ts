@@ -16,6 +16,7 @@ import {
   TRACE_METADATA,
 } from './constants';
 import { PROJECT_ID_ATTR, projectIdFromContext } from './project-id';
+import { inLocalEval } from './local-eval';
 import type { Redact } from './types';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -106,7 +107,7 @@ export interface TraceRootSpanProcessorOptions {
 }
 
 /**
- * Wraps an inner SpanProcessor and injects TraceRoot SDK metadata attributes
+ * Wraps an inner SpanProcessor and injects traceroot SDK metadata attributes
  * on every span start. The inner processor handles export batching and, when
  * the Vercel AI SDK is in use, OpenInference attribute enrichment.
  */
@@ -129,6 +130,11 @@ export class TraceRootSpanProcessor implements SpanProcessor {
   private readonly _dropSpansWithoutProjectId: boolean;
   private readonly _exportSpan?: (span: ReadableSpan) => boolean;
 
+  // Spans started in a local evaluation run's cases (see local-eval.ts), never exported. Those are
+  // normally non-recording already; this catches one started through a provider that came up only
+  // after its case began, e.g. a case a cancelled run stopped waiting for.
+  private readonly _localEvalSpans = new WeakSet<object>();
+
   constructor(
     inner: SpanProcessor, // ← WIDENED
     opts: TraceRootSpanProcessorOptions = {},
@@ -150,7 +156,12 @@ export class TraceRootSpanProcessor implements SpanProcessor {
   }
 
   onStart(span: Span, parentContext: Context): void {
-    // The structural traceroot.span.* keys computed below stay SDK-owned.
+    if (inLocalEval()) {
+      this._localEvalSpans.add(span);
+      return;
+    }
+    // Caller-supplied globals may override the sdk/environment/git keys (folded into
+    // _baseAttributes), but the structural traceroot.span.* keys computed below stay SDK-owned.
     span.setAttributes(this._baseAttributes);
 
     // Enrich every span with its full name path from root to current span.
@@ -227,6 +238,7 @@ export class TraceRootSpanProcessor implements SpanProcessor {
   }
 
   onEnd(span: ReadableSpan): void {
+    if (this._localEvalSpans.has(span)) return;
     // Invariant: children must be started before their parent ends. A child span
     // started after onEnd runs here loses the map-based ancestry lookup for
     // NonRecordingSpan parents (no attribute fallback exists for those).
@@ -238,7 +250,7 @@ export class TraceRootSpanProcessor implements SpanProcessor {
       if (!_hasWarnedUnattributedDrop) {
         _hasWarnedUnattributedDrop = true;
         console.warn(
-          `[TraceRoot] dropping span "${span.name}": no traceroot.project_id and no ` +
+          `[traceroot] dropping span "${span.name}": no traceroot.project_id and no ` +
             'process-default project is configured, so it cannot be routed. ' +
             'Further drops will not be logged.',
         );
@@ -324,7 +336,7 @@ export class RedactingSpanExporter implements SpanExporter {
       const late = copies.filter((copy) => copy === LATE).length;
       if (late > 0) {
         diag.warn(
-          `[TraceRoot] redact did not settle within ${REDACT_TIMEOUT_MS}ms for ${late} of ${spans.length} spans; blanking their attribute values`,
+          `[traceroot] redact did not settle within ${REDACT_TIMEOUT_MS}ms for ${late} of ${spans.length} spans; blanking their attribute values`,
         );
       }
       return await Promise.all(
@@ -350,7 +362,7 @@ function shouldExport(predicate: (span: ReadableSpan) => boolean, span: Readable
   try {
     return predicate(span) !== false;
   } catch (err) {
-    diag.warn('[TraceRoot] exportSpan threw; exporting the span', err);
+    diag.warn('[traceroot] exportSpan threw; exporting the span', err);
     return true;
   }
 }
@@ -374,7 +386,7 @@ export async function redactAttributes(
   try {
     const redacted: unknown = await redact(theirs);
     if (typeof redacted !== 'object' || redacted === null || Array.isArray(redacted)) {
-      diag.warn('[TraceRoot] redact returned a non-object; blanking attribute values');
+      diag.warn('[traceroot] redact returned a non-object; blanking attribute values');
       return blanked(theirs, ours);
     }
     // Spread inside the try: copying the result can throw (e.g. a throwing getter).
@@ -382,7 +394,7 @@ export async function redactAttributes(
   } catch (err) {
     // Name only the error type: its message may quote the data being redacted.
     diag.warn(
-      `[TraceRoot] redact threw ${err instanceof Error ? err.name : typeof err}; blanking attribute values`,
+      `[traceroot] redact threw ${err instanceof Error ? err.name : typeof err}; blanking attribute values`,
     );
     return blanked(theirs, ours);
   }
@@ -415,7 +427,7 @@ async function redactedCopy(redact: Redact, span: ReadableSpan): Promise<Readabl
       ),
     ]);
   // Object.create, not a spread: a spread loses spanContext() and the prototype getters.
-  // Only TraceRoot's exporter receives this copy; other processors keep the original span.
+  // Only traceroot's exporter receives this copy; other processors keep the original span.
   return Object.assign(Object.create(span), {
     attributes: { ...rest, 'traceroot.redacted': true },
     events: span.events.map((event, i) =>

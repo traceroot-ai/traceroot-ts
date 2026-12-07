@@ -4,6 +4,7 @@ import { isTracingSuppressed } from '@opentelemetry/core';
 import { OUTPUT_VALUE } from '@arizeai/openinference-semantic-conventions';
 import { applyCommonAttributes, trySerialize } from './attributes';
 import { _isGlobalAutoInitSuppressed } from './spans';
+import { inLocalEval } from './local-eval';
 import { ObserveOptions } from './types';
 import {
   assertValidTraceId,
@@ -37,7 +38,7 @@ function isAsyncGeneratorFunction(fn: unknown): boolean {
  * - If fn is an async generator function, the span stays open until the generator is
  *   exhausted and all yielded items are collected as output.
  * - Nested calls automatically become child spans via AsyncLocalStorage context propagation.
- * - Works as a no-op if TraceRoot is not initialized. Auto-initializes if TRACEROOT_API_KEY is set.
+ * - Works as a no-op if traceroot is not initialized. Auto-initializes if TRACEROOT_API_KEY is set.
  *
  * @example
  * // Auto-capture args as input, return value as output:
@@ -112,11 +113,11 @@ async function _observeRegular<A extends unknown[], T>(
       // A span that is non-recording because the active context is suppressed (any
       // observe() call made from inside a local eval run's task) is a deliberate
       // choice, not a forgotten initialize() -- same exemption as startSpan()'s
-      // analogous guard in spans.ts.
-      if (!isTracingSuppressed(context.active()) && !_hasWarnedUninit) {
+      // analogous guard in spans.ts, local-run mark included.
+      if (!isTracingSuppressed(context.active()) && !inLocalEval() && !_hasWarnedUninit) {
         _hasWarnedUninit = true;
         console.warn(
-          '[TraceRoot] observe() called but TraceRoot.initialize() was not called. Spans will not be recorded.',
+          '[traceroot] observe() called but TraceRoot.initialize() was not called. Spans will not be recorded.',
         );
       }
       try {
@@ -204,10 +205,10 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
   if (force && span.isRecording()) warnIfForcingFailed(forcedId, span);
 
   if (!span.isRecording()) {
-    if (!isTracingSuppressed(context.active()) && !_hasWarnedUninit) {
+    if (!isTracingSuppressed(context.active()) && !inLocalEval() && !_hasWarnedUninit) {
       _hasWarnedUninit = true;
       console.warn(
-        '[TraceRoot] observe() called but TraceRoot.initialize() was not called. Spans will not be recorded.',
+        '[traceroot] observe() called but TraceRoot.initialize() was not called. Spans will not be recorded.',
       );
     }
     yield* fn(...args);
