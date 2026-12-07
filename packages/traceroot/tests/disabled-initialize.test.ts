@@ -29,6 +29,8 @@ function setEnv(name: string, value: string | undefined): void {
 }
 
 const exportedBodies: string[] = [];
+const warnings: string[] = [];
+const originalWarn = console.warn;
 const server = createServer((req, res) => {
   const chunks: Buffer[] = [];
   req.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -136,6 +138,7 @@ after(() => {
 });
 
 beforeEach(() => {
+  console.warn = (...args: unknown[]) => void warnings.push(args.join(' '));
   setEnv('TRACEROOT_API_KEY', 'test-key');
   setEnv('TRACEROOT_ENABLED', undefined);
   setEnv('TRACEROOT_HOST_URL', `http://127.0.0.1:${(server.address() as AddressInfo).port}`);
@@ -150,6 +153,8 @@ afterEach(async () => {
   __setInstrumentedProvidersForTest([]);
   TraceRoot._clearCredentials();
   exportedBodies.length = 0;
+  console.warn = originalWarn;
+  warnings.length = 0;
   for (const name of ENV) setEnv(name, savedEnv[name]);
 });
 
@@ -161,6 +166,7 @@ describe('after initialize({ enabled: false })', () => {
         TraceRoot.initialize({ enabled: false });
         await run();
         await assertNotStarted();
+        assert.deepEqual(warnings, []);
       });
     }
   }
@@ -207,9 +213,12 @@ describe('after initialize({ enabled: false })', () => {
 });
 
 describe('initialize({ enabled: false }) on a started SDK', () => {
-  it('leaves tracing on, and no traced call restarts it after shutdown()', async () => {
+  it('warns, leaves tracing on, and no traced call restarts it after shutdown()', async () => {
     TraceRoot.initialize();
+    assert.deepEqual(warnings, []);
     TraceRoot.initialize({ enabled: false });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /initialize\(\{ enabled: false \}\).*shutdown\(\)/);
     await assertExports();
     await TraceRoot.shutdown();
     exportedBodies.length = 0;
@@ -226,6 +235,14 @@ describe('starting the SDK from TRACEROOT_API_KEY', () => {
       if (span !== undefined) assert.equal(await exported(span), true);
     });
   }
+
+  it('a traced call without initialize() or an API key still warns', async () => {
+    setEnv('TRACEROOT_API_KEY', undefined);
+    await observe({ name: 'probe' }, async () => 1);
+    startSpan({ name: 'probe' }).end();
+    assert.equal(warnings.length, 2);
+    for (const warning of warnings) assert.match(warning, /initialize\(\) was not called/);
+  });
 
   it('observe() starts it again after shutdown()', async () => {
     TraceRoot.initialize({ enabled: true });

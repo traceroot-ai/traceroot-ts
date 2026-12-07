@@ -181,6 +181,11 @@ export class TraceRoot {
     // Kept even with tracing disabled: eval uploads can still run on ambient credentials.
     if (!_isInitialized) _redact = options.redact;
     if (!enabled) {
+      if (_isInitialized && _autoInitDisabled) {
+        console.warn(
+          '[traceroot] initialize({ enabled: false }) called after tracing started. Tracing stays on until shutdown().',
+        );
+      }
       return;
     }
 
@@ -382,6 +387,11 @@ export class TraceRoot {
     process.once('beforeExit', () => {
       void TraceRoot.flush().catch(() => {});
     });
+  }
+
+  /** @internal Whether the caller turned tracing off with initialize({ enabled: false }). */
+  static _isTurnedOff(): boolean {
+    return _autoInitDisabled;
   }
 
   /** @internal Start the SDK for a traced call, unless the caller turned tracing off with

@@ -107,6 +107,11 @@ export function _isGlobalAutoInitSuppressed(): boolean {
   return _suppressGlobalAutoInitDepth > 0 || inLocalEval();
 }
 
+/** @internal Whether spans are unrecorded by choice, so "initialize() was not called" would be wrong. */
+export function _isTracingOffOnPurpose(): boolean {
+  return TraceRoot._isTurnedOff() || isTracingSuppressed(context.active()) || inLocalEval();
+}
+
 export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): Span {
   // When a tracer is supplied (e.g. the eval engine's private, non-exporting tracer for
   // a local run), use it verbatim and do NOT touch the global exporting provider — this
@@ -168,13 +173,7 @@ export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): S
   // observe() call made from inside a local run's task) is the same kind of deliberate choice,
   // just made via the context instead of via tracerOverride -- same exemption. Without a context
   // manager that suppression doesn't reach the task, so the local-run mark exempts it too.
-  if (
-    !tracerOverride &&
-    !otel.isRecording() &&
-    !isTracingSuppressed(context.active()) &&
-    !inLocalEval() &&
-    !_hasWarnedUninit
-  ) {
+  if (!tracerOverride && !otel.isRecording() && !_isTracingOffOnPurpose() && !_hasWarnedUninit) {
     _hasWarnedUninit = true;
     console.warn(
       '[traceroot] startSpan() called but TraceRoot.initialize() was not called. Spans will not be recorded.',
