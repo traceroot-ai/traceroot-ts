@@ -7,12 +7,16 @@ import { wireClaudeAgentSDKInstrumentation } from './claude-agent-sdk';
 import { wirePiCodingAgentInstrumentation } from './pi';
 import { instrumentPiAgentCore } from './pi-agent-core';
 import { withAnthropicFallback } from './anthropic';
+import { isWorkerd } from './fetch-exporter';
+import type { OpenInferenceInstrumentation } from './types';
 
 type InstrumentationWithManualPatch = Instrumentation & {
   manuallyInstrument(moduleRef: unknown): void;
 };
 
-type InstrumentationCtor = new () => InstrumentationWithManualPatch;
+type InstrumentationCtor = new (options?: {
+  instrumentationConfig?: { enabled?: boolean };
+}) => InstrumentationWithManualPatch;
 
 const OPENINFERENCE_PACKAGES = {
   openAI: ['@arizeai/openinference-instrumentation-openai', 'OpenAIInstrumentation'],
@@ -48,7 +52,9 @@ export function __setInstrumentedProvidersForTest(providers: string[]): void {
 // resolve, even though only the configured provider ever loads. A require obtained from
 // createRequire is opaque to bundlers, so these stay runtime requires, while the names stay
 // literal so static analysis can see the full set of loadable modules.
-const requireOptional = createRequire(__filename);
+// Resolved per call, not at module load: an ES module bundle (Cloudflare Workers) has no
+// __filename, and only a configured instrumentation needs it.
+const requireOptional = (id: string): Record<string, unknown> => createRequire(__filename)(id);
 
 const OPENINFERENCE_LOADERS: Record<string, () => Record<string, unknown>> = {
   '@arizeai/openinference-instrumentation-openai': () =>
@@ -67,15 +73,31 @@ function loadInstrumentation(pkg: string, exportName: string): InstrumentationCt
   const load = OPENINFERENCE_LOADERS[pkg];
   if (!load) return null;
   try {
-    const mod = load();
-    const ctor = mod[exportName];
-    if (typeof ctor !== 'function') return null;
-    return pkg === '@arizeai/openinference-instrumentation-anthropic'
-      ? withAnthropicFallback(ctor as Parameters<typeof withAnthropicFallback>[0])
-      : (ctor as InstrumentationCtor);
+    const ctor = load()[exportName];
+    return typeof ctor === 'function' ? asInstrumentationCtor(pkg, ctor) : null;
   } catch {
     return null;
   }
+}
+
+function asInstrumentationCtor(pkg: string, ctor: unknown): InstrumentationCtor {
+  return pkg === '@arizeai/openinference-instrumentation-anthropic'
+    ? withAnthropicFallback(ctor as Parameters<typeof withAnthropicFallback>[0])
+    : (ctor as InstrumentationCtor);
+}
+
+function isPassedInstrumentation(entry: unknown): entry is OpenInferenceInstrumentation {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    'module' in entry &&
+    isConstructor((entry as { instrumentation?: unknown }).instrumentation)
+  );
+}
+
+/** Classes have a prototype; arrow functions do not and cannot be called with `new`. */
+function isConstructor(value: unknown): boolean {
+  return typeof value === 'function' && value.prototype !== undefined;
 }
 
 /**
@@ -113,13 +135,35 @@ export function wireInstrumentations(
   const instrs: Instrumentation[] = [];
 
   for (const [key, [pkg, exportName]] of Object.entries(OPENINFERENCE_PACKAGES)) {
-    const moduleRef = instrumentModules[key as keyof typeof OPENINFERENCE_PACKAGES];
-    if (!moduleRef) continue;
-    const Ctor = loadInstrumentation(pkg, exportName);
-    if (!Ctor) {
-      throw new Error(`[traceroot] Failed to load ${pkg}. Install it: npm install ${pkg}`);
+    const entry = instrumentModules[key as keyof typeof OPENINFERENCE_PACKAGES];
+    if (!entry) continue;
+    if (key === 'typeSafe' && isWorkerd()) {
+      // Its manuallyInstrument() calls isEnabled(), which only the Node build of
+      // @opentelemetry/instrumentation defines.
+      throw new Error('[traceroot] typeSafe is not supported on Cloudflare Workers.');
     }
-    const instr = new Ctor();
+    const passed = isPassedInstrumentation(entry);
+    if (!passed && typeof entry === 'object' && 'instrumentation' in entry) {
+      throw new Error(
+        `[traceroot] instrumentModules.${key}.instrumentation must be the class ${exportName}.`,
+      );
+    }
+    const moduleRef = passed ? entry.module : entry;
+    const Ctor = passed
+      ? asInstrumentationCtor(pkg, entry.instrumentation)
+      : loadInstrumentation(pkg, exportName);
+    if (!Ctor) {
+      throw new Error(
+        isWorkerd()
+          ? `[traceroot] ${pkg} cannot be loaded at runtime on Cloudflare Workers. Import ` +
+              `${exportName} from it and pass { module, instrumentation } for ${key}.`
+          : `[traceroot] Failed to load ${pkg}. Install it: npm install ${pkg}`,
+      );
+    }
+    // On workerd the instrumentation resolves to its browser build, whose constructor calls
+    // this.enable() when enabled; OpenInference instrumentations do not define it there.
+    // Manual patching below does not need it enabled.
+    const instr = new Ctor(isWorkerd() ? { instrumentationConfig: { enabled: false } } : undefined);
     instrs.push(instr);
     instr.manuallyInstrument(moduleRef);
     _instrumentedProviders.add(key);
@@ -138,7 +182,10 @@ export function wireInstrumentations(
     instrumentPiAgentCore(instrumentModules.piAgentCore);
   }
 
-  if (instrs.length > 0) {
+  // Not on workerd: registerInstrumentations() enables a disabled instrumentation, which is the
+  // same missing enable() as above. The manual patch is already applied, and the
+  // instrumentation traces through the global provider TraceRoot registered.
+  if (instrs.length > 0 && !isWorkerd()) {
     registerInstrumentations({ instrumentations: instrs });
   }
 }
