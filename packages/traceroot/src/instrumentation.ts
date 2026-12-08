@@ -6,6 +6,7 @@ import { wireOpenAIAgentsProcessor } from './openai-agents';
 import { wireClaudeAgentSDKInstrumentation } from './claude-agent-sdk';
 import { wirePiCodingAgentInstrumentation } from './pi';
 import { instrumentPiAgentCore } from './pi-agent-core';
+import { wireOllamaInstrumentation } from './ollama';
 import { withAnthropicFallback } from './anthropic';
 
 type InstrumentationWithManualPatch = Instrumentation & {
@@ -136,6 +137,9 @@ export function wireInstrumentations(
   }
   if (instrumentModules.piAgentCore) {
     instrumentPiAgentCore(instrumentModules.piAgentCore);
+  }
+  if (instrumentModules.ollama) {
+    wireOllamaInstrumentation(instrumentModules.ollama);
   }
 
   if (instrs.length > 0) {
