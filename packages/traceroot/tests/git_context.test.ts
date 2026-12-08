@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import vm from 'node:vm';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import {
@@ -8,6 +9,7 @@ import {
   captureSourceLocation,
   harvestCiGitContext,
   gitContextFromFiles,
+  relativePath,
 } from '../src/git_context';
 
 describe('autoDetectGitContext()', () => {
@@ -197,5 +199,38 @@ describe('captureSourceLocation()', () => {
         `functionName should include "myTestFn", got: ${result.functionName}`,
       );
     }
+  });
+
+  it('skips Windows backslash node_modules and SDK frames', () => {
+    for (const filename of [
+      'C:\\app\\node_modules\\traceroot\\dist\\index.js',
+      'C:\\repo\\packages\\traceroot\\dist\\index.js',
+      'C:\\repo\\packages\\traceroot\\src\\observe.ts',
+    ]) {
+      const result = vm.runInNewContext(
+        'function sdkWrapper() { return captureSourceLocation(); }\nsdkWrapper();',
+        { captureSourceLocation },
+        { filename },
+      ) as ReturnType<typeof captureSourceLocation>;
+
+      assert.ok(
+        result.functionName !== 'sdkWrapper',
+        `expected Windows frame (${filename}) to be skipped, got functionName=${result.functionName}`,
+      );
+    }
+  });
+});
+
+describe('relativePath()', () => {
+  it('resolves Windows backslash paths against forward-slash git root and lowercase drive letters', () => {
+    assert.equal(relativePath('C:\\app\\src\\index.ts', 'C:/app'), 'src/index.ts');
+    assert.equal(relativePath('c:\\app\\src\\index.ts', 'C:/app'), 'src/index.ts');
+    assert.equal(relativePath('c:\\src\\index.ts', 'C:\\'), 'src/index.ts');
+  });
+
+  it('requires a path separator boundary after gitRoot', () => {
+    assert.equal(relativePath('/work/repo-other/app.js', '/work/repo'), undefined);
+    assert.equal(relativePath('C:\\work\\repo-other\\app.js', 'C:/work/repo'), undefined);
+    assert.equal(relativePath('/work/repo/app.js', '/work/repo/'), 'app.js');
   });
 });
