@@ -101,6 +101,11 @@ export function _getExportTargetForTesting(): ExportTarget | undefined {
   return _exportTarget;
 }
 
+/** @internal — keep environment fallback precedence independently testable. */
+export function _resolveEnvironmentForTesting(environment?: string): string {
+  return environment ?? process.env['TRACEROOT_ENVIRONMENT'] ?? 'default';
+}
+
 /**
  * Decide whether unattributed spans should be dropped at export. Only when internal
  * mode has no request-level fallback at all: no process-default projectId AND no
@@ -238,7 +243,7 @@ export class TraceRoot {
         : undefined;
     const exporter = redactingExporter ?? otlpExporter;
 
-    const environment = options.environment ?? process.env['TRACEROOT_ENVIRONMENT'];
+    const environment = _resolveEnvironmentForTesting(options.environment);
 
     // `|| undefined` so an empty option/env var ('') is treated as unset —
     // otherwise it would block fallback detection and suppress the warning.
