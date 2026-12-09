@@ -8,6 +8,7 @@ import {
   _resetForTesting,
   resolveExportTarget,
   _getExportTargetForTesting,
+  _resolveEnvironmentForTesting,
   shouldDropUnattributed,
 } from '../src/traceroot';
 import { TraceRootSpanProcessor } from '../src/processor';
@@ -207,6 +208,33 @@ describe('TraceRoot.initialize()', () => {
       messages.some((m) => m.includes('git context incomplete')),
       `Expected a warn for empty git env vars, got: ${JSON.stringify(messages)}`,
     );
+  });
+});
+
+describe('TRACEROOT_ENVIRONMENT fallback', () => {
+  const previousEnvironment = process.env['TRACEROOT_ENVIRONMENT'];
+
+  afterEach(() => {
+    if (previousEnvironment === undefined) {
+      delete process.env['TRACEROOT_ENVIRONMENT'];
+    } else {
+      process.env['TRACEROOT_ENVIRONMENT'] = previousEnvironment;
+    }
+  });
+
+  it('uses the explicit option before the environment variable', () => {
+    process.env['TRACEROOT_ENVIRONMENT'] = 'from-env';
+    assert.equal(_resolveEnvironmentForTesting('from-option'), 'from-option');
+  });
+
+  it('uses TRACEROOT_ENVIRONMENT when the option is omitted', () => {
+    process.env['TRACEROOT_ENVIRONMENT'] = 'production';
+    assert.equal(_resolveEnvironmentForTesting(), 'production');
+  });
+
+  it('uses default when neither the option nor environment variable is set', () => {
+    delete process.env['TRACEROOT_ENVIRONMENT'];
+    assert.equal(_resolveEnvironmentForTesting(), 'default');
   });
 });
 
