@@ -39,6 +39,16 @@ export const REDACTABLE_KEYS = new Set([
   SpanAttributes.EVAL_SCORE_VALUE,
 ]);
 const METADATA_KEYS = new Set([SPAN_METADATA, TRACE_METADATA]);
+// Temporal's worker sink copies WorkflowInfo fields onto workflow and activity spans. These
+// fields can contain application payloads, unlike the workflow identifiers that are useful
+// for trace navigation.
+const TEMPORAL_PAYLOAD_KEYS = new Set([
+  'memo',
+  'searchAttributes',
+  'typedSearchAttributes',
+  'lastResult',
+  'lastFailure',
+]);
 // Non-traceroot keys ingest reads for user, session, model, token usage, cost, span kind and error
 // grouping (mirrors backend/worker/otel_transform.py), held back so redact cannot drop them.
 const HELD_BACK_KEYS = new Set([
@@ -260,7 +270,17 @@ export class TraceRootSpanProcessor implements SpanProcessor {
       return;
     }
     if (this._exportSpan !== undefined && !shouldExport(this._exportSpan, span)) return;
-    this.inner.onEnd(span);
+    const attributes = Object.fromEntries(
+      Object.entries(span.attributes).filter(([key]) => !TEMPORAL_PAYLOAD_KEYS.has(key)),
+    );
+    const hasTemporalPayload =
+      Object.keys(attributes).length !== Object.keys(span.attributes).length;
+    // Keep the caller's ReadableSpan intact for other processors and references retained by
+    // instrumentation. Only the copy sent through TraceRoot's export pipeline is sanitized.
+    const exportSpan = hasTemporalPayload
+      ? (Object.assign(Object.create(span), { attributes }) as ReadableSpan)
+      : span;
+    this.inner.onEnd(exportSpan);
   }
 
   forceFlush(): Promise<void> {
