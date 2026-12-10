@@ -4,8 +4,10 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-import { Emitter, runSuite } from '../src/eval';
+import { Emitter, EvalRunResult, FakeTransport, runSuite } from '../src/eval';
+import type { ScorerSpec } from '../src/eval';
 import { main } from '../src/eval/runner';
 import { TraceRoot } from '../src/traceroot';
 
@@ -378,5 +380,218 @@ describe('runner: a run whose close fails after every case ran', () => {
     assert.equal(fatal.message, 'Error: POST /runs returned 503');
     assert.ok(!('local_run_id' in fatal));
     assert.ok(!existsSync(out));
+  });
+});
+
+// --- scorer policy, ownership and provenance in the run file --------------------------------------
+
+/** Every ownership shape one run can record, one scorer each. */
+const OWNERSHIP_SRC = `
+import { Dataset, Evaluation, scorer } from '${EVAL_IMPORT}';
+const data = new Dataset('ownership');
+for (const id of ['a', 'b', 'c']) data.add({ id }, { id, expected: id });
+// A boolean metric under its scorer's own name.
+const exact = scorer((ctx: any) => ctx.output === ctx.expected, { name: 'exact_match', version: '1' });
+// One numeric metric under another name than its scorer's.
+const grade = scorer(() => ({ name: 'quality', value: 0.9 }), {
+  name: 'grade', valueType: 'numeric', threshold: 0.5, version: '1',
+});
+// A metric map.
+const multi = scorer(() => ({ ok: true, conf: 0.7 }), { name: 'multi', threshold: 0.5, version: '1' });
+// Runs on every case and emits nothing.
+const silent = scorer(() => null, { name: 'silent', version: '1' });
+// Emits on two cases and raises on the third.
+const flaky = scorer(
+  (ctx: any) => {
+    if (ctx.input.id === 'b') throw new Error('judge unavailable');
+    return 1;
+  },
+  { name: 'flaky', version: '1' },
+);
+// Raises on every case.
+const broken = scorer(
+  () => {
+    throw new Error('always');
+  },
+  { name: 'broken', version: '1' },
+);
+export const ownership = new Evaluation({
+  name: 'ownership',
+  dataset: data,
+  task: (x: any) => x.id,
+  scorers: [exact, grade, multi, silent, flaky, broken],
+  metadata: { team: 'routing' },
+});
+`;
+
+/** Two scorers that both emit 'lenient': ownership is recorded as it happened, not corrected. */
+const MISOWNED_SRC = `
+import { Dataset, Evaluation, scorer } from '${EVAL_IMPORT}';
+const data = new Dataset('misowned');
+for (const id of ['a', 'b']) data.add({ id }, { id });
+const lenient = scorer(() => 0.85, {
+  name: 'lenient', valueType: 'numeric', threshold: 0.5, version: '1',
+});
+const strict = scorer(() => ({ name: 'lenient', value: 0.85 }), {
+  name: 'strict', valueType: 'numeric', threshold: 0.9, version: '1',
+});
+export const misowned = new Evaluation({
+  name: 'misowned', dataset: data, task: (x: any) => x.id, scorers: [lenient, strict],
+});
+`;
+
+/** Every task raises, so no scorer ever runs. */
+const NO_SCORER_SRC = `
+import { Dataset, Evaluation, scorer } from '${EVAL_IMPORT}';
+const data = new Dataset('no-scorer');
+for (const id of ['a', 'b']) data.add({ id }, { id });
+const exact = scorer(() => true, { name: 'exact_match', version: '1' });
+export const noScorer = new Evaluation({
+  name: 'no-scorer',
+  dataset: data,
+  task: () => {
+    throw new Error('provider down');
+  },
+  scorers: [exact],
+});
+`;
+
+/** Records what a re-upload declares: policy on registration, metadata, ownership on close. */
+class RecordingTransport extends FakeTransport {
+  scorerSpecs: ScorerSpec[] | undefined = undefined;
+}
+
+/** Run one eval file locally into `out` and read back the run file and its events. */
+async function runLocally(
+  name: string,
+  src: string,
+): Promise<{ events: Record<string, any>[]; run: Record<string, any>; path: string }> {
+  const out = join(dir, 'runs');
+  const events = await collect([writeEvalFile(name, src)], { out_dir: out });
+  const done = events.find((e) => e.type === 'evaluation_completed')!;
+  return { events, run: readRun(done.artifact.run), path: done.artifact.run };
+}
+
+function writeEvalFile(name: string, src: string): string {
+  const file = join(dir, name);
+  writeFileSync(file, src);
+  return file;
+}
+
+describe('runner: scorer policy and ownership in the run file', () => {
+  it('records the metrics of each scorer as the engine recorded them', async () => {
+    const { run } = await runLocally('ownership_eval.ts', OWNERSHIP_SRC);
+    assert.deepEqual(run.emitted_metrics, {
+      exact_match: ['exact_match'],
+      grade: ['quality'], // a renamed metric keeps its real owner
+      multi: ['conf', 'ok'], // sorted
+      silent: [], // ran on every case, emitted nothing
+      flaky: ['flaky'], // emitted on some cases, raised on another
+      broken: [], // raised on every case
+    });
+  });
+
+  it('writes the same scorer policy and ownership as save() does for the run', async () => {
+    const file = writeEvalFile('ownership_eval.ts', OWNERSHIP_SRC);
+    const events = await collect([file], { out_dir: join(dir, 'runs') });
+    const run = readRun(events.find((e) => e.type === 'evaluation_completed')!.artifact.run);
+
+    const mod = await import(pathToFileURL(file).href);
+    const savedPath = join(dir, 'saved.json');
+    (await mod.ownership.run({ local: true, progress: false })).save(savedPath);
+    const saved = JSON.parse(readFileSync(savedPath, 'utf8'));
+
+    assert.deepEqual(run.scorer_specs, saved.scorer_specs);
+    assert.deepEqual(run.emitted_metrics, saved.emitted_metrics);
+    assert.deepEqual(run.metadata, saved.metadata);
+    assert.deepEqual(
+      run.scorer_specs.map((s: any) => s.name),
+      ['exact_match', 'grade', 'multi', 'silent', 'flaky', 'broken'],
+    );
+    const grade = run.scorer_specs.find((s: any) => s.name === 'grade');
+    assert.deepEqual(
+      {
+        key: grade.key,
+        version: grade.version,
+        scorer_type: grade.scorer_type,
+        value_type: grade.value_type,
+        direction: grade.direction,
+        threshold: grade.threshold,
+        output_type: grade.output_type,
+      },
+      {
+        key: 'grade',
+        version: '1',
+        scorer_type: 'code',
+        value_type: 'numeric',
+        direction: 'higher_is_better',
+        threshold: 0.5,
+        output_type: 'score',
+      },
+    );
+    assert.equal(run.metadata.team, 'routing');
+  });
+
+  it('records the SDK that wrote the run', async () => {
+    const { events, run } = await runLocally('ownership_eval.ts', OWNERSHIP_SRC);
+    assert.equal(run.sdk_language, 'typescript');
+    assert.equal(run.sdk_version, events.find((e) => e.type === 'hello')!.sdk_version);
+    assert.match(run.sdk_version, /^\d+\.\d+\.\d+/);
+  });
+
+  it('records two scorers emitting one metric as it happened', async () => {
+    const { run } = await runLocally('misowned_eval.ts', MISOWNED_SRC);
+    assert.deepEqual(run.emitted_metrics, { lenient: ['lenient'], strict: ['lenient'] });
+    assert.deepEqual(
+      run.scorer_specs.map((s: any) => [s.name, s.threshold]),
+      [
+        ['lenient', 0.5],
+        ['strict', 0.9],
+      ],
+    );
+  });
+
+  it('records an empty map when no scorer ran', async () => {
+    const { run } = await runLocally('no_scorer_eval.ts', NO_SCORER_SRC);
+    assert.equal(run.counts.task_errors, 2);
+    assert.deepEqual(run.emitted_metrics, {});
+    assert.deepEqual(
+      run.scorer_specs.map((s: any) => s.name),
+      ['exact_match'],
+    );
+  });
+
+  it('a run file loads back and re-uploads with its policy, ownership and metadata', async () => {
+    const { run, path } = await runLocally('ownership_eval.ts', OWNERSHIP_SRC);
+    const loaded = EvalRunResult.load(path);
+    assert.deepEqual(loaded.scorerSpecs, run.scorer_specs);
+    assert.deepEqual(loaded.emittedMetrics, run.emitted_metrics);
+    assert.deepEqual(loaded.metadata, run.metadata);
+
+    const sink = new RecordingTransport();
+    await loaded.upload(sink);
+    assert.deepEqual(sink.scorerSpecs, run.scorer_specs);
+    assert.deepEqual(sink.lastRunMetadata, run.metadata);
+    assert.deepEqual(sink.lastEmittedMetrics, run.emitted_metrics);
+  });
+
+  it('a kept run records the same policy, ownership and SDK as a normal run', async () => {
+    const normal = await runMain(closingEval({ data: 'dataset', closeFails: false }), {
+      reporting: true,
+      out_dir: join(dir, 'ok'),
+    });
+    const failed = await runMain(closingEval({ data: 'dataset', closeFails: true }), {
+      reporting: true,
+      out_dir: join(dir, 'failed'),
+    });
+    const run = readRun(only(failed.events, 'evaluation_completed').artifact.run);
+    const okRun = readRun(only(normal.events, 'evaluation_completed').artifact.run);
+    assert.equal(run.upload.close_confirmed, false);
+    assert.deepEqual(run.emitted_metrics, { exact_match: ['exact_match'], quality: ['quality'] });
+    assert.deepEqual(run.emitted_metrics, okRun.emitted_metrics);
+    assert.deepEqual(run.scorer_specs, okRun.scorer_specs);
+    assert.deepEqual(run.metadata, okRun.metadata);
+    assert.equal(run.sdk_language, 'typescript');
+    assert.equal(run.sdk_version, only(failed.events, 'hello').sdk_version);
   });
 });

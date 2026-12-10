@@ -459,6 +459,9 @@ export function writeArtifacts(
     local_run_id: result.localRunId,
     run_id: result.runId,
     created_at: o.createdAt ?? nowIso(),
+    // The SDK that wrote the run: the same version the `hello` event names.
+    sdk_language: 'typescript',
+    sdk_version: SDK_VERSION,
     evaluation_name: result.name,
     status: o.status,
     candidate_version: o.candidateVersion,
@@ -473,10 +476,18 @@ export function writeArtifacts(
           case_count: result.dataset.caseCount,
         }
       : null,
+    metadata: result.metadata,
     scorers: Object.keys(result.scoreSummary).map((n) => ({
       name: n,
       version: versions[n] ?? null,
     })),
+    // The declared policy and the scorer -> emitted-metric ownership, as save() writes them: a run
+    // loaded back from this file re-uploads with both, and a comparison can tell which scorer owns
+    // each metric. Ownership is the engine's own record, never rebuilt from names: a scorer that
+    // ran and emitted nothing maps to [], and a run in which no scorer ran is {}. A cancelled run,
+    // saved from the cases it collected, has neither (null).
+    scorer_specs: result.scorerSpecs,
+    emitted_metrics: result.emittedMetrics,
     counts: counts(result),
     scores: Object.fromEntries(Object.entries(result.scoreSummary).map(([k, v]) => [k, { ...v }])),
     upload: {
