@@ -246,6 +246,8 @@ export interface EvalRunResultInit {
   metadata?: Record<string, unknown> | null;
   scorerSpecs?: ScorerSpec[] | null;
   emittedMetrics?: Record<string, string[]> | null;
+  evaluationKey?: string | null;
+  environment?: string | null;
 }
 
 /** The full, immutable result of an evaluation run. */
@@ -268,6 +270,9 @@ export class EvalRunResult {
   // upload() re-declares it on finishRun (else a re-upload omits the manifest the platform keys
   // each emitted metric's owner on).
   emittedMetrics: Record<string, string[]> | null;
+  // Keep registration identity separate from free-form run metadata.
+  evaluationKey: string | null;
+  environment: string | null;
 
   constructor(init: EvalRunResultInit) {
     this.name = init.name;
@@ -281,6 +286,8 @@ export class EvalRunResult {
     this.metadata = init.metadata ?? null;
     this.scorerSpecs = init.scorerSpecs ?? null;
     this.emittedMetrics = init.emittedMetrics ?? null;
+    this.evaluationKey = init.evaluationKey ?? null;
+    this.environment = init.environment ?? null;
   }
 
   // --- inspection ---
@@ -355,6 +362,8 @@ export class EvalRunResult {
       },
       metadata: this.metadata,
       scorer_specs: this.scorerSpecs,
+      evaluation_key: this.evaluationKey,
+      environment: this.environment,
       emitted_metrics: this.emittedMetrics,
     };
   }
@@ -384,6 +393,8 @@ export class EvalRunResult {
         : null,
       runId: d.run_id ?? null,
       metadata: d.metadata ?? null,
+      evaluationKey: d.evaluation_key ?? null,
+      environment: d.environment ?? null,
       scorerSpecs: d.scorer_specs ?? null,
       emittedMetrics: d.emitted_metrics ?? null,
     });
@@ -428,6 +439,8 @@ export class EvalRunResult {
         : null,
       runId: d.run_id ?? null,
       metadata: d.metadata ?? null,
+      evaluationKey: d.evaluation_key ?? null,
+      environment: d.environment ?? null,
     });
   }
 
@@ -443,7 +456,7 @@ export class EvalRunResult {
    * Explicitly upload this retained run's results/scores (idempotent). Replays the item
    * results through the reporting layer, preserving test_case_ids; localRunId is the
    * idempotency key. Without a transport, a PlatformTransport is built from the dataset ref
-   * + scorer names (needs credentials).
+   * + scorer names and registration identity (needs credentials).
    */
   async upload(transport?: import('./transport').EvalTransport): Promise<EvalRunResult> {
     let active = transport;
@@ -464,6 +477,8 @@ export class EvalRunResult {
         candidateVersion: this.candidateVersion,
         datasetVersionId: this.dataset.datasetVersionId,
         clientRunId: this.localRunId,
+        evaluationKey: this.evaluationKey,
+        environment: this.environment ?? undefined,
         // Re-declare each metric's threshold/direction (captured at run time) so a re-upload's
         // per-score `passed` matches the original run instead of registering policy-less. null (an
         // older/loaded run without specs) falls back to names.
@@ -556,6 +571,8 @@ export interface MakeRunResultOptions {
   metadata?: Record<string, unknown> | null;
   scorerSpecs?: ScorerSpec[] | null;
   emittedMetrics?: Record<string, string[]> | null;
+  evaluationKey?: string | null;
+  environment?: string | null;
 }
 
 /** Build an EvalRunResult (computes the score summary). */

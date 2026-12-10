@@ -9,7 +9,11 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { Dataset, evaluate } from '../src/eval';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { Dataset, EvalRunResult, evaluate } from '../src/eval';
 import type { ScorerContext } from '../src/eval';
 import { PlatformTransport } from '../src/eval/platform';
 import type { PlatformTransportOptions } from '../src/eval/platform';
@@ -112,4 +116,49 @@ describe('evaluate threads the key', () => {
     });
     assert.equal(registerBody().evaluation_key, 'from-the-transport');
   });
+});
+
+it('re-uploads saved runs with their original key, environment and client run ID', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'eval-registration-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'run.json');
+  const previousKey = process.env.TRACEROOT_API_KEY;
+  const previousHost = process.env.TRACEROOT_HOST_URL;
+  process.env.TRACEROOT_API_KEY = 'tr-x';
+  process.env.TRACEROOT_HOST_URL = 'https://h';
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.TRACEROOT_API_KEY;
+    else process.env.TRACEROOT_API_KEY = previousKey;
+    if (previousHost === undefined) delete process.env.TRACEROOT_HOST_URL;
+    else process.env.TRACEROOT_HOST_URL = previousHost;
+  });
+
+  const run = await evaluate({
+    name: 'Nightly regression',
+    dataset: dataset(),
+    task: echo,
+    scorers: [ok],
+    transport: transport({ evaluationKey: 'nightly-ci', environment: 'staging' }),
+    evaluationKey: 'definition-key',
+    environment: 'definition-environment',
+    progress: false,
+  });
+  run.save(path);
+  await EvalRunResult.load(path).upload();
+
+  // Missing fields in earlier V1 files retain the default registration behavior.
+  const legacy = JSON.parse(readFileSync(path, 'utf8'));
+  delete legacy.evaluation_key;
+  delete legacy.environment;
+  writeFileSync(path, JSON.stringify(legacy));
+  await EvalRunResult.load(path).upload();
+
+  const registrations = calls
+    .filter((c) => c.url.endsWith('/evaluation-runs'))
+    .map(({ body }) => [body.evaluation_key, body.environment, body.client_run_id]);
+  assert.deepEqual(registrations, [
+    ['nightly-ci', 'staging', run.localRunId],
+    ['nightly-ci', 'staging', run.localRunId],
+    ['Nightly regression', 'evaluation', run.localRunId],
+  ]);
 });
