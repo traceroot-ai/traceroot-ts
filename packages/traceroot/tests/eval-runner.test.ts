@@ -14,7 +14,7 @@ import { TraceRoot } from '../src/traceroot';
 const EVAL_IMPORT = join(__dirname, '..', 'src', 'eval').replace(/\\/g, '/');
 
 const EVAL_SRC = `
-import { Dataset, Evaluation, FakeTransport } from '${join(__dirname, '..', 'src', 'eval').replace(/\\/g, '/')}';
+import { Dataset, Evaluation, FakeTransport } from '${EVAL_IMPORT}';
 const ds = new Dataset('tickets');
 ds.add({ m: 'charge' }, { id: 'a', expected: { r: 'billing' } });
 ds.add({ m: 'hello' }, { id: 'b', expected: { r: 'general' } });
@@ -227,6 +227,13 @@ function stable(record: Record<string, any>): Record<string, any> {
   return rest;
 }
 
+/** A run file without what differs between two runs of the same cases: its own id, time and
+ *  files, how its close went, and each case's trace and timing. */
+function content(run: ReturnType<typeof readRun>): ReturnType<typeof readRun> {
+  const { local_run_id: _l, created_at: _c, artifact: _a, upload: _u, cases, ...rest } = run;
+  return { ...rest, cases: cases.map(stable) };
+}
+
 function readRun(path: string): Record<string, any> {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
@@ -291,8 +298,13 @@ describe('runner: a run whose close fails after every case ran', () => {
       assert.equal(run.status, 'completed');
       assert.equal(run.run_mode, 'full');
       assert.equal(run.is_final, true);
+      // Everything else is what the run TraceRoot closed records: dataset ref, counts, scores,
+      // policy, ownership, SDK and cases.
+      assert.deepEqual(content(run), content(okRun));
+      assert.deepEqual(run.emitted_metrics, { exact_match: ['exact_match'], quality: ['quality'] });
+      assert.equal(run.sdk_language, 'typescript');
+      assert.equal(run.sdk_version, only(failed.events, 'hello').sdk_version);
       // The engine's own dataset ref: the selected cases, never a partial run's placeholder.
-      assert.deepEqual(run.dataset, okRun.dataset);
       assert.equal(run.dataset.case_count, 3);
       if (data === 'inline') {
         assert.deepEqual(run.dataset, {
@@ -304,10 +316,6 @@ describe('runner: a run whose close fails after every case ran', () => {
       } else {
         assert.notEqual(run.dataset.revision, 'rev_partial');
       }
-      assert.deepEqual(run.counts, okRun.counts);
-      assert.deepEqual(run.scorers, okRun.scorers);
-      assert.deepEqual(run.scores, okRun.scores);
-      assert.deepEqual(run.cases.map(stable), okRun.cases.map(stable));
       assert.deepEqual(readCases(done.artifact.cases), readCases(okDone.artifact.cases));
       assert.deepEqual(
         readCases(done.artifact.cases).map((c) => c.case_id),
@@ -474,6 +482,33 @@ export const noScorer = new Evaluation({
 });
 `;
 
+/** Metadata, on the evaluation or on its scorer, that JSON can't hold as it is: a BigInt or a
+ *  cycle. `plain` is the same evaluation with nothing unusual in it. */
+function unusualMetadataEval(
+  on: 'evaluation' | 'scorer',
+  value: 'plain' | 'bigint' | 'cycle',
+): string {
+  const meta =
+    value === 'bigint'
+      ? `const meta: Record<string, unknown> = { suite: 'meta', tokens: BigInt(10) };`
+      : value === 'cycle'
+        ? `const meta: Record<string, unknown> = { suite: 'meta' };\nmeta.self = meta;`
+        : `const meta: Record<string, unknown> = { suite: 'meta' };`;
+  return `
+import { Dataset, Evaluation, scorer } from '${EVAL_IMPORT}';
+${meta}
+const data = new Dataset('unusual');
+for (const id of ['a', 'b']) data.add({ id }, { id, expected: id });
+const exact = scorer((ctx: any) => ctx.output === ctx.expected, {
+  name: 'exact_match', version: '1', ${on === 'scorer' ? 'metadata: meta' : ''}
+});
+export const unusual = new Evaluation({
+  name: 'unusual', dataset: data, task: (x: any) => x.id, scorers: [exact],
+  ${on === 'evaluation' ? 'metadata: meta,' : `metadata: { suite: 'meta' },`}
+});
+`;
+}
+
 /** Records what a re-upload declares: policy on registration, metadata, ownership on close. */
 class RecordingTransport extends FakeTransport {
   scorerSpecs: ScorerSpec[] | undefined = undefined;
@@ -593,23 +628,44 @@ describe('runner: scorer policy and ownership in the run file', () => {
     assert.deepEqual(sink.lastEmittedMetrics, run.emitted_metrics);
   });
 
-  it('a kept run records the same policy, ownership and SDK as a normal run', async () => {
-    const normal = await runMain(closingEval({ data: 'dataset', closeFails: false }), {
-      reporting: true,
-      out_dir: join(dir, 'ok'),
+  for (const on of ['evaluation', 'scorer'] as const) {
+    it(`keeps the run when the ${on}'s metadata holds a BigInt or a cycle`, async () => {
+      const save = async (value: 'plain' | 'bigint' | 'cycle') => {
+        const file = writeEvalFile(
+          `unusual_${on}_${value}_eval.ts`,
+          unusualMetadataEval(on, value),
+        );
+        const events = await collect([file], { out_dir: join(dir, value) });
+        assert.deepEqual(lifecycle(events).slice(-2), ['evaluation_completed', 'suite_completed']);
+        const done = only(events, 'evaluation_completed');
+        assert.ok(existsSync(done.artifact.cases));
+        return { done, run: readRun(done.artifact.run), cases: readCases(done.artifact.cases) };
+      };
+      const plain = await save('plain');
+      for (const value of ['bigint', 'cycle'] as const) {
+        const { done, run, cases } = await save(value);
+        // Everything the CLI reads is what the same run without the BigInt or cycle records.
+        assert.deepEqual(done.counts, plain.done.counts);
+        assert.deepEqual(done.score_summary, plain.done.score_summary);
+        assert.deepEqual(run.counts, plain.run.counts);
+        assert.deepEqual(run.scores, plain.run.scores);
+        assert.deepEqual(run.emitted_metrics, plain.run.emitted_metrics);
+        assert.deepEqual(cases, plain.cases);
+        // Only the metadata that JSON can't hold becomes a marker, as a case payload does.
+        const [spec] = run.scorer_specs;
+        const odd = on === 'evaluation' ? run.metadata : spec.metadata;
+        assert.equal(odd.unserializable, true);
+        assert.match(odd.reason, value === 'bigint' ? /BigInt/ : /circular/);
+        if (on === 'evaluation') {
+          assert.deepEqual(run.scorer_specs, plain.run.scorer_specs);
+        } else {
+          assert.deepEqual(run.metadata, plain.run.metadata);
+          assert.deepEqual(
+            { ...spec, metadata: null },
+            { ...plain.run.scorer_specs[0], metadata: null },
+          );
+        }
+      }
     });
-    const failed = await runMain(closingEval({ data: 'dataset', closeFails: true }), {
-      reporting: true,
-      out_dir: join(dir, 'failed'),
-    });
-    const run = readRun(only(failed.events, 'evaluation_completed').artifact.run);
-    const okRun = readRun(only(normal.events, 'evaluation_completed').artifact.run);
-    assert.equal(run.upload.close_confirmed, false);
-    assert.deepEqual(run.emitted_metrics, { exact_match: ['exact_match'], quality: ['quality'] });
-    assert.deepEqual(run.emitted_metrics, okRun.emitted_metrics);
-    assert.deepEqual(run.scorer_specs, okRun.scorer_specs);
-    assert.deepEqual(run.metadata, okRun.metadata);
-    assert.equal(run.sdk_language, 'typescript');
-    assert.equal(run.sdk_version, only(failed.events, 'hello').sdk_version);
-  });
+  }
 });
