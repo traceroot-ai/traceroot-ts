@@ -8,6 +8,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
+import { inspect } from 'node:util';
 
 import { Dataset, EvalCompletionError, EvalRunResult, FakeTransport, evaluate } from '../src/eval';
 import {
@@ -122,6 +123,30 @@ describe('completion never masks the real error', () => {
       unconfirmedResultCount: 0,
       closeConfirmed: false,
     });
+  });
+
+  it('keeps the run it hands back out of the error when the error is serialized', async () => {
+    // The run holds every case's input and output. Logging or reporting the error must not carry
+    // them: an error reporter serializes an error's own enumerable properties.
+    const data = new Dataset('d');
+    data.upsert({ input: { note: 'case-payload-7f3a' }, id: 'c0', expected: null });
+    const err = await evaluate({
+      name: 'r',
+      dataset: data,
+      task: echo,
+      scorers: [ok],
+      transport: new BrokenFinish(),
+    }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err instanceof EvalCompletionError);
+    // Still there for a caller that asks for it.
+    assert.deepEqual(err.result?.itemResults[0].output, { note: 'case-payload-7f3a' });
+    assert.ok(!Object.keys(err).includes('result'));
+    assert.ok(!JSON.stringify(err).includes('case-payload-7f3a'));
+    assert.ok(!inspect(err, { depth: Infinity }).includes('case-payload-7f3a'));
+    assert.ok(!JSON.stringify({ ...err }).includes('case-payload-7f3a'));
   });
 
   it('a run that failed before closing hands back no run', async () => {
