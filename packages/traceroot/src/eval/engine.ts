@@ -879,6 +879,15 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     ) {
       (active as PlatformTransport).evaluationKey = options.evaluationKey;
     }
+    // Same seam for environment: forward options.environment when the transport left it at the
+    // default ('evaluation'), while preserving an environment explicitly passed to the transport.
+    if (
+      options.environment !== undefined &&
+      'environment' in active &&
+      !(active as { hasExplicitEnvironment?: boolean }).hasExplicitEnvironment
+    ) {
+      (active as { environment: string }).environment = options.environment;
+    }
 
     // A reported run's structural spans export and are linked to its results. A local run gets a
     // non-exporting tracer: the span tree carries the case input and the task output as span I/O, so
@@ -1118,12 +1127,26 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     caseCount: cases.length,
   };
 
+  const effectiveEvaluationKey =
+    ('evaluationKey' in active ? (active as PlatformTransport).evaluationKey : null) ??
+    options.evaluationKey ??
+    null;
+  const effectiveEnvironment =
+    (options.environment !== undefined &&
+    !(active as { hasExplicitEnvironment?: boolean }).hasExplicitEnvironment
+      ? options.environment
+      : 'environment' in active
+        ? (active as { environment?: string }).environment
+        : undefined) ?? environment;
+
   const result = makeRunResult(name, itemResults, uploadState, {
     localRunId,
     runId: active.runId ?? null,
     candidateVersion: candidateVersion ?? null,
     dataset: datasetRef,
     metadata: runMetadata,
+    evaluationKey: effectiveEvaluationKey,
+    environment: effectiveEnvironment,
     // Retain the declared scorer policy so an explicit result.upload() can re-declare each metric's
     // threshold/direction rather than re-register policy-less. Captured from the scorers directly
     // (`specs` above), not the transport, so a local/Fake run — "run now, upload later" — keeps it.

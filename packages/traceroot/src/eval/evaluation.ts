@@ -22,6 +22,9 @@ export class Evaluation {
   readonly name: string;
   readonly dataset: EvaluateOptions['dataset'];
   readonly candidateVersion?: string;
+  readonly environment?: string;
+  readonly evaluationKey?: string;
+  readonly transport?: EvaluateOptions['transport'];
   readonly scorers: EvaluateOptions['scorers'];
   readonly select?: (c: import('./types').EvalCase) => boolean;
 
@@ -46,6 +49,9 @@ export class Evaluation {
     this.name = rest.name;
     this.dataset = rest.dataset;
     this.candidateVersion = rest.candidateVersion;
+    this.environment = rest.environment;
+    this.evaluationKey = rest.evaluationKey;
+    this.transport = rest.transport;
     this.scorers = rest.scorers;
     this.select = rest.select;
   }
