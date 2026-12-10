@@ -6,6 +6,9 @@
 import type { EvalCase, Score } from './types';
 import type { EvalItemResult, EvalRunResult, UploadState } from './results';
 
+/** The run each `EvalCompletionError` hands back, kept off the error's own properties. */
+const handedBack = new WeakMap<EvalCompletionError, EvalRunResult>();
+
 /**
  * The evaluation ran, but the run could not be finalized on the platform.
  *
@@ -20,11 +23,6 @@ import type { EvalItemResult, EvalRunResult, UploadState } from './results';
  * does.
  */
 export class EvalCompletionError extends Error {
-  /** The run that couldn't be closed. Not enumerable: it holds every case's input and output, so
-   *  `JSON.stringify(err)`, `console.log(err)` and error reporters that serialize an error's own
-   *  properties leave it out. Read it as `err.result`. */
-  declare readonly result?: EvalRunResult;
-
   constructor(
     message: string,
     readonly completionError: unknown,
@@ -32,9 +30,15 @@ export class EvalCompletionError extends Error {
   ) {
     super(message);
     this.name = 'EvalCompletionError';
-    if (result !== undefined) {
-      Object.defineProperty(this, 'result', { value: result, enumerable: false });
-    }
+    if (result !== undefined) handedBack.set(this, result);
+  }
+
+  /** The run that couldn't be closed. It holds every case's input and output, so it isn't kept on
+   *  the error itself: `JSON.stringify(err)`, `console.log(err)`, `console.log('%o', err)`,
+   *  `util.inspect(err, { showHidden: true })` and a copy of the error's own properties all leave
+   *  it out. Read it as `err.result`. */
+  get result(): EvalRunResult | undefined {
+    return handedBack.get(this);
   }
 }
 

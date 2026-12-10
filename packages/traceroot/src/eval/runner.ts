@@ -679,23 +679,29 @@ async function runOne(
   let artifact: Record<string, unknown> | null = null;
   if (!options.no_artifact) {
     const [runPath, casesPath] = artifactPaths(options, result.localRunId);
-    artifact = writeArtifacts(
-      result,
-      runPath,
-      casesPath,
-      {
-        status,
-        runMode,
-        isFinal,
-        sampleCount: chosen !== null ? chosen.size : null,
-        sampleSeed: chosen !== null ? seed : null,
-        candidateVersion,
-        createdAt,
-        maxPayloadBytes:
-          options.max_payload_bytes != null ? Number(options.max_payload_bytes) : null,
-      },
-      policy,
-    );
+    try {
+      artifact = writeArtifacts(
+        result,
+        runPath,
+        casesPath,
+        {
+          status,
+          runMode,
+          isFinal,
+          sampleCount: chosen !== null ? chosen.size : null,
+          sampleSeed: chosen !== null ? seed : null,
+          candidateVersion,
+          createdAt,
+          maxPayloadBytes:
+            options.max_payload_bytes != null ? Number(options.max_payload_bytes) : null,
+        },
+        policy,
+      );
+    } catch (writeError) {
+      // The write error is the failure, but it mustn't hide that TraceRoot didn't close the run.
+      if (closeFailure) throw alsoUnfinalized(writeError, closeFailure);
+      throw writeError;
+    }
   }
 
   emitter.emit({
@@ -718,8 +724,22 @@ async function runOne(
     artifact,
   });
   if (cancelled) throw new CancelledError();
-  // Reported as before, as `fatal`, now naming the run it saved (see main).
+  // Reported as `fatal`, which names the run saved above (see main).
   if (closeFailure) throw closeFailure;
+}
+
+/** The write error of a run TraceRoot didn't close, saying so too: its message gains the close
+ *  failure's, which becomes its `cause`. Parity with Python's `raise … from`. */
+function alsoUnfinalized(writeError: unknown, closeFailure: EvalCompletionError): Error {
+  const err = writeError instanceof Error ? writeError : new Error(String(writeError));
+  err.message += `; the run also couldn't be finalized on TraceRoot: ${closeFailure.message}`;
+  Object.defineProperty(err, 'cause', {
+    value: closeFailure,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+  return err;
 }
 
 function partialResult(

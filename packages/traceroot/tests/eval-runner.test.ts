@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { Emitter, EvalRunResult, FakeTransport, runSuite } from '../src/eval';
+import { Emitter, EvalCompletionError, EvalRunResult, FakeTransport, runSuite } from '../src/eval';
 import type { ScorerSpec } from '../src/eval';
 import { main } from '../src/eval/runner';
 import { TraceRoot } from '../src/traceroot';
@@ -175,6 +175,9 @@ export const routing = new Evaluation({
 const CLOSE_FAILED =
   'EvalCompletionError: the evaluation ran but the run could not be finalized on the platform: ' +
   "Error: POST /complete returned 503. The run stays 'running' until a retry completes it.";
+
+/** What a failed write of a run TraceRoot didn't close adds before the close failure. */
+const ALSO_UNFINALIZED = "; the run also couldn't be finalized on TraceRoot: ";
 
 /** The unconfirmed-close upload state, written for a run TraceRoot didn't confirm closing. */
 const UNCONFIRMED_CLOSE = {
@@ -352,19 +355,34 @@ describe('runner: a run whose close fails after every case ran', () => {
     assert.equal(fatal.local_run_id, done.local_run_id);
   });
 
-  it('a failed write is reported as it always has been, naming no run', async () => {
-    // The run directory can't be created under a file, so writing the kept run fails.
+  it('a failed write is reported with the close failure, naming no run', async () => {
+    // The run directory can't be created under a file, so writing the kept run fails. The write
+    // error is still the failure reported, and it says the run wasn't finalized on TraceRoot.
     const blocker = join(dir, 'blocker');
     writeFileSync(blocker, '');
-    const { events } = await runMain(closingEval({ data: 'dataset', closeFails: true }), {
-      reporting: true,
-      out_dir: join(blocker, 'runs'),
-    });
+    const src = closingEval({ data: 'dataset', closeFails: true });
+    const options = { reporting: true, out_dir: join(blocker, 'runs') };
+    const { events } = await runMain(src, options);
     assert.deepEqual(lifecycle(events), ['hello', 'evaluation_started', 'fatal']);
     const fatal = only(events, 'fatal');
     assert.equal(fatal.kind, 'harness_error');
-    assert.match(fatal.message, /ENOTDIR/);
+    const [written, unfinalized, ...rest] = fatal.message.split(ALSO_UNFINALIZED);
+    assert.match(written, /^Error: ENOTDIR\b/);
+    assert.equal(unfinalized, CLOSE_FAILED.replace(/^EvalCompletionError: /, ''));
+    assert.deepEqual(rest, []);
     assert.ok(!('local_run_id' in fatal));
+
+    // The error is the write error itself, caused by the close failure.
+    const file = join(dir, 'closing_write_eval.ts');
+    writeFileSync(file, src);
+    const err = await runSuite([file], options, new Emitter(() => {})).then(
+      () => null,
+      (e) => e,
+    );
+    assert.equal(err.code, 'ENOTDIR');
+    assert.ok(err.cause instanceof EvalCompletionError);
+    assert.equal(err.cause.message, unfinalized);
+    assert.ok(!Object.keys(err).includes('cause'));
   });
 
   it('a run that fails to register keeps nothing and names no run', async () => {
