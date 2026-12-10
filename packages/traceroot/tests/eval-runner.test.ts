@@ -6,6 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { Emitter, runSuite } from '../src/eval';
+import { main } from '../src/eval/runner';
+import { TraceRoot } from '../src/traceroot';
+
+const EVAL_IMPORT = join(__dirname, '..', 'src', 'eval').replace(/\\/g, '/');
 
 const EVAL_SRC = `
 import { Dataset, Evaluation, FakeTransport } from '${join(__dirname, '..', 'src', 'eval').replace(/\\/g, '/')}';
@@ -27,8 +31,12 @@ beforeEach(() => {
   evalFile = join(dir, 'routing_eval.ts');
   writeFileSync(evalFile, EVAL_SRC);
 });
+const realFlush = TraceRoot.flush;
 afterEach(() => {
+  TraceRoot.flush = realFlush;
   delete process.env['TRACEROOT_ENABLED'];
+  delete process.env['TRACEROOT_EVAL_OPTIONS'];
+  delete process.env['TRACEROOT_EVAL_EVENT_FILE'];
 });
 
 function collect(
@@ -98,5 +106,277 @@ describe('runner', () => {
   it('filter selects by evaluation name', async () => {
     const events = await collect([evalFile], { filter: ['nope'], mode: 'list', reporting: true });
     assert.equal(events.find((e) => e.type === 'definitions').evaluations.length, 0);
+  });
+});
+
+// --- a run whose close fails after every case ran ------------------------------------------------
+
+interface ClosingEval {
+  /** A synced-style Dataset, or inline cases. Either way `select` drops case 'd'. */
+  data: 'dataset' | 'inline';
+  /** TraceRoot rejects closing the run. */
+  closeFails: boolean;
+  /** Every per-case result POST is rejected too. */
+  dropResults?: boolean;
+  /** The 'quality' scorer throws on case 'b'. */
+  scorerThrowsOnB?: boolean;
+}
+
+/** One evaluation that registers as platform-run-1, scores three of four cases and then closes. */
+function closingEval(o: ClosingEval): string {
+  const data =
+    o.data === 'dataset'
+      ? `const data = new Dataset('tickets');
+for (const [id, m, r] of CASES) data.add({ m }, { id, expected: { r } });`
+      : `const data = CASES.map(([id, m, r]) => ({ id, input: { m }, expected: { r } }));`;
+  return `
+import { Dataset, Evaluation, FakeTransport, scorer } from '${EVAL_IMPORT}';
+const CASES: Array<[string, string, string]> = [
+  ['a', 'charge', 'billing'],
+  ['b', 'hello', 'general'],
+  ['c', 'refund', 'billing'],
+  ['d', 'skipped', 'general'],
+];
+${data}
+class Registered extends FakeTransport {
+  runId = 'platform-run-1';
+  async recordItemResult(...args: any[]): Promise<void> {
+    ${o.dropResults ? "throw new Error('POST /results returned 400');" : 'return (super.recordItemResult as any)(...args);'}
+  }
+  async finishRun(...args: any[]): Promise<any> {
+    ${o.closeFails ? "throw new Error('POST /complete returned 503');" : 'return (super.finishRun as any)(...args);'}
+  }
+}
+const exact = scorer(
+  (ctx: any) => JSON.stringify(ctx.output) === JSON.stringify(ctx.expected),
+  { name: 'exact_match', version: '1' },
+);
+const quality = scorer(
+  (ctx: any) => {
+    ${o.scorerThrowsOnB ? "if (ctx.input.m === 'hello') throw new Error('judge unavailable');" : ''}
+    return 0.9;
+  },
+  { name: 'quality', valueType: 'numeric', threshold: 0.8, version: '2' },
+);
+export const routing = new Evaluation({
+  name: 'ticket-routing',
+  dataset: data,
+  select: (c: any) => c.id !== 'd',
+  task: (x: any) => ({ r: x.m === 'hello' ? 'general' : 'billing' }),
+  scorers: [exact, quality],
+  transport: new Registered(),
+});
+`;
+}
+
+/** The message an upload close failure has always been reported with. */
+const CLOSE_FAILED =
+  'EvalCompletionError: the evaluation ran but the run could not be finalized on the platform: ' +
+  "Error: POST /complete returned 503. The run stays 'running' until a retry completes it.";
+
+/** The unconfirmed-close upload state, written for a run TraceRoot didn't confirm closing. */
+const UNCONFIRMED_CLOSE = {
+  status: 'uploaded',
+  dashboard_url: null,
+  failed_result_count: 0,
+  unconfirmed_result_count: 0,
+  close_confirmed: false,
+};
+
+let runs = 0;
+
+/** Run the runner's entry point on one eval file, as traceroot-cli does, and read its events. */
+async function runMain(
+  src: string,
+  options: Record<string, unknown>,
+): Promise<{ code: number; events: Record<string, any>[] }> {
+  runs += 1;
+  const file = join(dir, `closing_${runs}_eval.ts`);
+  writeFileSync(file, src);
+  const eventFile = join(dir, `events_${runs}.ndjson`);
+  process.env['TRACEROOT_EVAL_EVENT_FILE'] = eventFile;
+  process.env['TRACEROOT_EVAL_OPTIONS'] = JSON.stringify(options);
+  TraceRoot.flush = async () => {};
+  const code = await main([file]);
+  const events = readFileSync(eventFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  return { code, events };
+}
+
+function only(events: Record<string, any>[], type: string): Record<string, any> {
+  const matching = events.filter((e) => e.type === type);
+  assert.equal(matching.length, 1, `expected one ${type} event, got ${matching.length}`);
+  return matching[0];
+}
+
+/** Event types other than the per-case ones, whose order depends on concurrency. */
+function lifecycle(events: Record<string, any>[]): string[] {
+  return events.map((e) => e.type).filter((t) => !t.startsWith('case_'));
+}
+
+/** A case record without the fields that differ between two runs of the same cases. */
+function stable(record: Record<string, any>): Record<string, any> {
+  const { trace_id: _t, duration_ms: _d, ...rest } = record;
+  return rest;
+}
+
+function readRun(path: string): Record<string, any> {
+  return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+function readCases(path: string): Record<string, any>[] {
+  return readFileSync(path, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => stable(JSON.parse(l)));
+}
+
+describe('runner: a run whose close fails after every case ran', () => {
+  for (const data of ['dataset', 'inline'] as const) {
+    it(`keeps the run's files, as a normal run writes them (${data})`, async () => {
+      const okOut = join(dir, 'ok');
+      const failOut = join(dir, 'failed');
+      const normal = await runMain(closingEval({ data, closeFails: false }), {
+        reporting: true,
+        out_dir: okOut,
+      });
+      const failed = await runMain(closingEval({ data, closeFails: true }), {
+        reporting: true,
+        out_dir: failOut,
+      });
+
+      // The failure is still reported, after the run, the way every runner failure is.
+      assert.equal(failed.code, 0);
+      assert.deepEqual(lifecycle(failed.events), [
+        'hello',
+        'evaluation_started',
+        'evaluation_completed',
+        'fatal',
+      ]);
+      assert.equal(failed.events.filter((e) => e.type === 'case_completed').length, 3);
+
+      const done = only(failed.events, 'evaluation_completed');
+      const fatal = only(failed.events, 'fatal');
+      assert.equal(fatal.kind, 'harness_error');
+      assert.equal(fatal.message, CLOSE_FAILED);
+      assert.equal(fatal.local_run_id, done.local_run_id);
+      assert.ok(String(done.local_run_id).startsWith('run_'));
+      // TraceRoot didn't confirm the close, so the run isn't reported as uploaded.
+      assert.equal(done.run_id, null);
+      assert.equal(done.status, 'completed');
+
+      const okDone = only(normal.events, 'evaluation_completed');
+      assert.equal(okDone.run_id, 'platform-run-1');
+      assert.deepEqual(done.counts, okDone.counts);
+      assert.deepEqual(done.dataset, okDone.dataset);
+      assert.deepEqual(done.score_summary, okDone.score_summary);
+      assert.equal(done.artifact.run, join(failOut, `${done.local_run_id}.json`));
+      assert.equal(done.artifact.cases, join(failOut, `${done.local_run_id}.cases.jsonl`));
+      assert.ok(existsSync(done.artifact.run));
+      assert.ok(existsSync(done.artifact.cases));
+
+      const run = readRun(done.artifact.run);
+      const okRun = readRun(okDone.artifact.run);
+      assert.equal(run.local_run_id, done.local_run_id);
+      assert.equal(run.run_id, 'platform-run-1'); // the registered run
+      assert.deepEqual(run.upload, UNCONFIRMED_CLOSE);
+      assert.deepEqual(okRun.upload, { ...UNCONFIRMED_CLOSE, close_confirmed: true });
+      assert.equal(run.status, 'completed');
+      assert.equal(run.run_mode, 'full');
+      assert.equal(run.is_final, true);
+      // The engine's own dataset ref: the selected cases, never a partial run's placeholder.
+      assert.deepEqual(run.dataset, okRun.dataset);
+      assert.equal(run.dataset.case_count, 3);
+      if (data === 'inline') {
+        assert.deepEqual(run.dataset, {
+          dataset_id: 'ds_inline',
+          revision: 'local-3',
+          dataset_version_id: null,
+          case_count: 3,
+        });
+      } else {
+        assert.notEqual(run.dataset.revision, 'rev_partial');
+      }
+      assert.deepEqual(run.counts, okRun.counts);
+      assert.deepEqual(run.scorers, okRun.scorers);
+      assert.deepEqual(run.scores, okRun.scores);
+      assert.deepEqual(run.cases.map(stable), okRun.cases.map(stable));
+      assert.deepEqual(readCases(done.artifact.cases), readCases(okDone.artifact.cases));
+      assert.deepEqual(
+        readCases(done.artifact.cases).map((c) => c.case_id),
+        ['a', 'b', 'c'],
+      );
+    });
+  }
+
+  it('records the case errors and dropped results of the run it keeps', async () => {
+    const out = join(dir, 'runs');
+    const { events } = await runMain(
+      closingEval({ data: 'dataset', closeFails: true, dropResults: true, scorerThrowsOnB: true }),
+      { reporting: true, out_dir: out },
+    );
+    const done = only(events, 'evaluation_completed');
+    assert.equal(done.status, 'completed_with_errors');
+    assert.equal(done.counts.scorer_errors, 1);
+    assert.equal(only(events, 'fatal').local_run_id, done.local_run_id);
+    const run = readRun(done.artifact.run);
+    assert.equal(run.status, 'completed_with_errors');
+    assert.deepEqual(run.upload, { ...UNCONFIRMED_CLOSE, failed_result_count: 3 });
+    const b = run.cases.find((c: any) => c.case_id === 'b');
+    assert.deepEqual(
+      b.scorer_errors.map((e: any) => e.scorer_name),
+      ['quality'],
+    );
+  });
+
+  it('reports the kept run without files when artifacts are off', async () => {
+    const { events } = await runMain(closingEval({ data: 'inline', closeFails: true }), {
+      reporting: true,
+      no_artifact: true,
+    });
+    assert.deepEqual(lifecycle(events), [
+      'hello',
+      'evaluation_started',
+      'evaluation_completed',
+      'fatal',
+    ]);
+    const done = only(events, 'evaluation_completed');
+    assert.equal(done.artifact, null);
+    assert.equal(done.run_id, null);
+    const fatal = only(events, 'fatal');
+    assert.equal(fatal.message, CLOSE_FAILED);
+    assert.equal(fatal.local_run_id, done.local_run_id);
+  });
+
+  it('a failed write is reported as it always has been, naming no run', async () => {
+    // The run directory can't be created under a file, so writing the kept run fails.
+    const blocker = join(dir, 'blocker');
+    writeFileSync(blocker, '');
+    const { events } = await runMain(closingEval({ data: 'dataset', closeFails: true }), {
+      reporting: true,
+      out_dir: join(blocker, 'runs'),
+    });
+    assert.deepEqual(lifecycle(events), ['hello', 'evaluation_started', 'fatal']);
+    const fatal = only(events, 'fatal');
+    assert.equal(fatal.kind, 'harness_error');
+    assert.match(fatal.message, /ENOTDIR/);
+    assert.ok(!('local_run_id' in fatal));
+  });
+
+  it('a run that fails to register keeps nothing and names no run', async () => {
+    const out = join(dir, 'runs');
+    const src = closingEval({ data: 'dataset', closeFails: true }).replace(
+      "runId = 'platform-run-1';",
+      "runId = null;\n  async createRun(): Promise<any> { throw new Error('POST /runs returned 503'); }",
+    );
+    const { code, events } = await runMain(src, { reporting: true, out_dir: out });
+    assert.equal(code, 0);
+    assert.deepEqual(lifecycle(events), ['hello', 'evaluation_started', 'fatal']);
+    const fatal = only(events, 'fatal');
+    assert.equal(fatal.message, 'Error: POST /runs returned 503');
+    assert.ok(!('local_run_id' in fatal));
+    assert.ok(!existsSync(out));
   });
 });

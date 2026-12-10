@@ -40,6 +40,7 @@ import {
 import { CancelledError, isDatasetSnapshot } from './engine';
 import { PlatformTransport, ScorerSpec } from './platform';
 import { describeScorers } from './scorers';
+import { EvalCompletionError } from './transport';
 
 export const EVAL_API_VERSION = 1;
 export function capabilities(): Record<string, boolean> {
@@ -638,6 +639,8 @@ async function runOne(
   if (options.timeout != null) overrides.timeout = options.timeout;
 
   let cancelled = false;
+  // Set when every case ran but TraceRoot didn't close the run: it is saved, then still fails.
+  let closeFailure: EvalCompletionError | undefined;
   let result: EvalRunResult;
   try {
     result = await evaluation.run(overrides);
@@ -651,6 +654,11 @@ async function runOne(
         runId: ce?.runId,
         uploadState: ce?.uploadState,
       });
+    } else if (err instanceof EvalCompletionError && err.result !== undefined) {
+      // The engine's own finished run (its dataset ref, counts and scores), not one rebuilt from
+      // the collected cases: only its close failed.
+      closeFailure = err;
+      result = err.result;
     } else {
       throw err;
     }
@@ -685,7 +693,9 @@ async function runOne(
     status,
     created_at: createdAt,
     local_run_id: result.localRunId,
-    run_id: result.runId,
+    // The TraceRoot run id once the run was uploaded: a run TraceRoot didn't close wasn't, though
+    // its file keeps the id it registered under.
+    run_id: closeFailure ? null : result.runId,
     dataset: {
       dataset_id: result.dataset?.datasetId ?? null,
       dataset_version_id: result.dataset?.datasetVersionId ?? null,
@@ -697,6 +707,8 @@ async function runOne(
     artifact,
   });
   if (cancelled) throw new CancelledError();
+  // Reported as before, as `fatal`, now naming the run it saved (see main).
+  if (closeFailure) throw closeFailure;
 }
 
 function partialResult(
@@ -789,7 +801,17 @@ export async function main(argv?: string[]): Promise<number> {
     const cancelled = await runSuite(paths, options, emitter, controller.signal, saveNow.signal);
     if (cancelled || signalled) return 130;
   } catch (exc) {
-    emitter.emit({ type: 'fatal', kind: 'harness_error', message: fmt(exc) });
+    const fatal: Record<string, unknown> = {
+      type: 'fatal',
+      kind: 'harness_error',
+      message: fmt(exc),
+    };
+    // A run whose close failed reaches here only once runOne has saved it and reported it with
+    // `evaluation_completed`, so the failure names that run.
+    if (exc instanceof EvalCompletionError && exc.result !== undefined) {
+      fatal['local_run_id'] = exc.result.localRunId;
+    }
+    emitter.emit(fatal);
   } finally {
     // Every return path flushes first: each result carries a trace_id, so a span left unbatched
     // at hard exit (process.exit skips the beforeExit auto-flush) is a run whose trace drill-down
