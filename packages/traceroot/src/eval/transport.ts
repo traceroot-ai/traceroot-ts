@@ -20,13 +20,21 @@ import type { EvalItemResult, EvalRunResult, UploadState } from './results';
  * does.
  */
 export class EvalCompletionError extends Error {
+  /** The run that couldn't be closed. Not enumerable: it holds every case's input and output, so
+   *  `JSON.stringify(err)`, `console.log(err)` and error reporters that serialize an error's own
+   *  properties leave it out. Read it as `err.result`. */
+  declare readonly result?: EvalRunResult;
+
   constructor(
     message: string,
     readonly completionError: unknown,
-    readonly result?: EvalRunResult,
+    result?: EvalRunResult,
   ) {
     super(message);
     this.name = 'EvalCompletionError';
+    if (result !== undefined) {
+      Object.defineProperty(this, 'result', { value: result, enumerable: false });
+    }
   }
 }
 
