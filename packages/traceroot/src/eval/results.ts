@@ -498,6 +498,18 @@ export class EvalRunResult {
         const withKey = active as { evaluationKey?: string | null };
         if (withKey.evaluationKey == null) withKey.evaluationKey = this.evaluationKey;
       }
+      if ('environment' in active) {
+        const withEnv = active as {
+          environment?: string;
+          hasExplicitEnvironment?: boolean;
+        };
+        if (
+          !withEnv.hasExplicitEnvironment &&
+          ('hasExplicitEnvironment' in active || withEnv.environment === 'evaluation')
+        ) {
+          withEnv.environment = this.environment;
+        }
+      }
     }
     const datasetName = this.dataset ? this.dataset.datasetId : '<inline>';
     // Preserve the run's metadata/provenance on re-upload instead of registering with null.

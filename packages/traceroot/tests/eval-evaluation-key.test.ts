@@ -195,13 +195,47 @@ describe('saved run re-upload preserves evaluationKey and environment', () => {
       task: echo,
       scorers: [ok],
       evaluationKey: 'capitals-ci',
+      environment: 'staging',
       local: true,
     });
     await result.upload(transport());
     assert.equal(registerBody().evaluation_key, 'capitals-ci');
+    assert.equal(registerBody().environment, 'staging');
 
     calls = [];
-    await result.upload(transport({ evaluationKey: 'override-key' }));
+    await result.upload(transport({ evaluationKey: 'override-key', environment: 'prod' }));
     assert.equal(registerBody().evaluation_key, 'override-key');
+    assert.equal(registerBody().environment, 'prod');
+
+    calls = [];
+    await result.upload(transport({ environment: 'evaluation' }));
+    assert.equal(registerBody().environment, 'evaluation');
+  });
+
+  it('evaluate forwards environment to a default-env explicit transport without overwriting explicit transport env', async () => {
+    const defaultEnvTransport = transport();
+    const res1 = await evaluate({
+      name: 'City lookup',
+      dataset: dataset(),
+      task: echo,
+      scorers: [ok],
+      transport: defaultEnvTransport,
+      environment: 'staging',
+    });
+    assert.equal(res1.environment, 'staging');
+    assert.equal(registerBody().environment, 'staging');
+
+    calls = [];
+    const explicitEnvTransport = transport({ environment: 'prod' });
+    const res2 = await evaluate({
+      name: 'City lookup',
+      dataset: dataset(),
+      task: echo,
+      scorers: [ok],
+      transport: explicitEnvTransport,
+      environment: 'staging',
+    });
+    assert.equal(res2.environment, 'prod');
+    assert.equal(registerBody().environment, 'prod');
   });
 });
