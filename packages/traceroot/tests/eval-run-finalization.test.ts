@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
 
-import { Dataset, EvalCompletionError, FakeTransport, evaluate } from '../src/eval';
+import { Dataset, EvalCompletionError, EvalRunResult, FakeTransport, evaluate } from '../src/eval';
 import {
   CANCEL_DRAIN_MS,
   CANCEL_SAVE_MS,
@@ -82,6 +82,65 @@ describe('completion never masks the real error', () => {
     // The transport error is carried as data, not chained — one error, not a cause chain.
     assert.equal(err.cause, undefined);
     assert.ok(err.completionError instanceof Error);
+  });
+
+  it('a completion failure hands back the run it could not close', async () => {
+    // Every case ran, so the run exists in full: the caller can still save it.
+    const err = await evaluate({
+      name: 'r',
+      dataset: ds(3),
+      task: echo,
+      scorers: [ok],
+      transport: new BrokenFinish(),
+    }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err instanceof EvalCompletionError);
+    assert.equal(
+      err.message,
+      'the evaluation ran but the run could not be finalized on the platform: ' +
+        "Error: HTTP 400: /complete rejected the payload. The run stays 'running' until a retry " +
+        'completes it.',
+    );
+    const result = err.result;
+    assert.ok(result instanceof EvalRunResult);
+    assert.deepEqual(
+      result.itemResults.map((it) => [it.caseId, it.scores.map((s) => s.value)]),
+      [
+        ['c0', [1]],
+        ['c1', [1]],
+        ['c2', [1]],
+      ],
+    );
+    assert.equal(result.dataset?.caseCount, 3);
+    assert.ok(result.localRunId.startsWith('run_'));
+    assert.deepEqual(result.uploadState, {
+      status: 'uploaded',
+      dashboardUrl: null,
+      failedResultCount: 0,
+      unconfirmedResultCount: 0,
+      closeConfirmed: false,
+    });
+  });
+
+  it('a run that failed before closing hands back no run', async () => {
+    const boom = () => {
+      throw new Error('no running event loop');
+    };
+    const err = await evaluate({
+      name: 'r',
+      dataset: ds(1),
+      task: echo,
+      scorers: [ok],
+      transport: new BrokenFinish(),
+      onCaseComplete: boom,
+    }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(!(err instanceof EvalCompletionError));
+    assert.equal((err as { result?: unknown }).result, undefined);
   });
 });
 

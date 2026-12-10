@@ -935,6 +935,9 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
   let bodyError: unknown;
   // A finalization failure on a CANCELLED run: kept, not thrown, so the cancellation survives.
   let cancelCompletionError: unknown;
+  // A finalization failure on a run whose cases all ran: thrown once the run is built, with it.
+  let closeFailed = false;
+  let closeError: unknown;
   // While a local run executes, keep everything in-process by suppressing tracing on the
   // OTel context that its cases run under (see the context.with(suppressTracing(...)) wrapper
   // below). OTel-JS honours suppression inside Tracer.startSpan, so any application span (user
@@ -1084,16 +1087,12 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
         // is saved in time whatever the close does.
         uploadState = unconfirmedClose();
       } else {
-        // The run itself succeeded: one clear error naming the completion failure, with the
-        // transport error carried as data rather than chained into a cause chain.
-        // Reached only in this else branch (body succeeded, nothing propagating), so this throw
-        // overrides no in-flight exception.
-        // eslint-disable-next-line no-unsafe-finally
-        throw new EvalCompletionError(
-          'the evaluation ran but the run could not be finalized on the platform: ' +
-            `${fmtError(completionErr)}. The run stays 'running' until a retry completes it.`,
-          completionErr,
-        );
+        // The run itself succeeded: every case ran, so it is built and saved like any finished
+        // run, saying its close wasn't confirmed, and then fails with one clear error naming the
+        // completion failure (below).
+        closeFailed = true;
+        closeError = completionErr;
+        uploadState = unconfirmedClose();
       }
     }
   }
@@ -1134,6 +1133,17 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
       [...emittedOwnership].map(([def, metrics]) => [def, [...metrics].sort()]),
     ),
   });
+
+  if (closeFailed) {
+    // The transport error is carried as data rather than chained into a cause chain, and the run
+    // rides along whole, so a caller (the runner) can still save it.
+    throw new EvalCompletionError(
+      'the evaluation ran but the run could not be finalized on the platform: ' +
+        `${fmtError(closeError)}. The run stays 'running' until a retry completes it.`,
+      closeError,
+      result,
+    );
+  }
 
   // When the bar was shown (interactive), print the run's summary too — so calling evaluate() on a
   // terminal SHOWS its result (metric means + counts) without the caller writing
