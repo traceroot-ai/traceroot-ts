@@ -8,8 +8,11 @@
 // a scorer's `key`. Parity with traceroot-py/tests/eval/test_evaluation_key.py.
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { Dataset, evaluate } from '../src/eval';
+import { Dataset, EvalRunResult, evaluate } from '../src/eval';
 import type { ScorerContext } from '../src/eval';
 import { PlatformTransport } from '../src/eval/platform';
 import type { PlatformTransportOptions } from '../src/eval/platform';
@@ -111,5 +114,94 @@ describe('evaluate threads the key', () => {
       evaluationKey: 'from-the-call',
     });
     assert.equal(registerBody().evaluation_key, 'from-the-transport');
+  });
+});
+
+describe('saved run re-upload preserves evaluationKey and environment', () => {
+  const prevApiKey = process.env['TRACEROOT_API_KEY'];
+  const prevHost = process.env['TRACEROOT_HOST_URL'];
+
+  afterEach(() => {
+    if (prevApiKey === undefined) delete process.env['TRACEROOT_API_KEY'];
+    else process.env['TRACEROOT_API_KEY'] = prevApiKey;
+    if (prevHost === undefined) delete process.env['TRACEROOT_HOST_URL'];
+    else process.env['TRACEROOT_HOST_URL'] = prevHost;
+  });
+
+  it('save -> load -> upload preserves evaluationKey, environment, and client_run_id', async () => {
+    process.env['TRACEROOT_API_KEY'] = 'tr-test';
+    process.env['TRACEROOT_HOST_URL'] = 'https://h';
+    const dir = mkdtempSync(join(tmpdir(), 'traceroot-reupload-'));
+    try {
+      const artifact = join(dir, 'run.json');
+      const result = await evaluate({
+        name: 'City lookup',
+        dataset: dataset(),
+        datasetId: 'ds_1',
+        task: echo,
+        scorers: [ok],
+        evaluationKey: 'capitals-ci',
+        environment: 'staging',
+        progress: false,
+      });
+      result.save(artifact);
+      await EvalRunResult.load(artifact).upload();
+
+      const regs = calls.filter((c) => c.url.endsWith('/evaluation-runs')).map((c) => c.body);
+      assert.equal(regs.length, 2);
+      for (const reg of regs) {
+        assert.equal(reg.evaluation_key, 'capitals-ci');
+        assert.equal(reg.environment, 'staging');
+      }
+      assert.equal(regs[0].client_run_id, regs[1].client_run_id);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('local run save -> load -> upload preserves evaluationKey and environment', async () => {
+    process.env['TRACEROOT_API_KEY'] = 'tr-test';
+    process.env['TRACEROOT_HOST_URL'] = 'https://h';
+    const dir = mkdtempSync(join(tmpdir(), 'traceroot-local-reupload-'));
+    try {
+      const artifact = join(dir, 'run.json');
+      const result = await evaluate({
+        name: 'City lookup',
+        dataset: dataset(),
+        datasetId: 'ds_1',
+        task: echo,
+        scorers: [ok],
+        evaluationKey: 'capitals-ci',
+        environment: 'staging',
+        local: true,
+        progress: false,
+      });
+      result.save(artifact);
+      await EvalRunResult.load(artifact).upload();
+
+      const regs = calls.filter((c) => c.url.endsWith('/evaluation-runs')).map((c) => c.body);
+      assert.equal(regs.length, 1);
+      assert.equal(regs[0].evaluation_key, 'capitals-ci');
+      assert.equal(regs[0].environment, 'staging');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('re-upload with an explicit transport forwards key without overwriting caller key', async () => {
+    const result = await evaluate({
+      name: 'City lookup',
+      dataset: dataset(),
+      task: echo,
+      scorers: [ok],
+      evaluationKey: 'capitals-ci',
+      local: true,
+    });
+    await result.upload(transport());
+    assert.equal(registerBody().evaluation_key, 'capitals-ci');
+
+    calls = [];
+    await result.upload(transport({ evaluationKey: 'override-key' }));
+    assert.equal(registerBody().evaluation_key, 'override-key');
   });
 });

@@ -1118,12 +1118,22 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     caseCount: cases.length,
   };
 
+  const effectiveEvaluationKey =
+    ('evaluationKey' in active ? (active as PlatformTransport).evaluationKey : null) ??
+    options.evaluationKey ??
+    null;
+  const effectiveEnvironment =
+    ('environment' in active ? (active as { environment?: string }).environment : undefined) ??
+    environment;
+
   const result = makeRunResult(name, itemResults, uploadState, {
     localRunId,
     runId: active.runId ?? null,
     candidateVersion: candidateVersion ?? null,
     dataset: datasetRef,
     metadata: runMetadata,
+    evaluationKey: effectiveEvaluationKey,
+    environment: effectiveEnvironment,
     // Retain the declared scorer policy so an explicit result.upload() can re-declare each metric's
     // threshold/direction rather than re-register policy-less. Captured from the scorers directly
     // (`specs` above), not the transport, so a local/Fake run — "run now, upload later" — keeps it.

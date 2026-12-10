@@ -459,6 +459,8 @@ export function writeArtifacts(
     run_id: result.runId,
     created_at: o.createdAt ?? nowIso(),
     evaluation_name: result.name,
+    evaluation_key: result.evaluationKey,
+    environment: result.environment,
     status: o.status,
     candidate_version: o.candidateVersion,
     run_mode: o.runMode,
