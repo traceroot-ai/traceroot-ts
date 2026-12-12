@@ -89,14 +89,23 @@ type ActiveLLMSpanState = {
   span: OTelSpan;
 };
 
+// A model call whose messages are still arriving.
+type PendingCall = {
+  // When another agent's message or a result followed. Unset again if the call goes on.
+  endTime?: Date;
+  messageId?: string;
+  messages: ClaudeAgentSDKMessage[];
+  startTime: Date;
+};
+
 type QueryState = {
   activeLLMSpansByParent: Map<string, ActiveLLMSpanState>;
   agentIdToToolUseId: Map<string, string>;
-  currentMessageStartTime: Date;
-  currentMessageId?: string;
   ctx: Context;
+  lastCallEndTime: Date;
   params: ClaudeAgentSDKQueryParams;
-  pendingAssistantMessages: ClaudeAgentSDKMessage[];
+  // One per agent: the messages of parallel agents interleave.
+  pendingCallsByParent: Map<string, PendingCall>;
   querySpan: OTelSpan;
   rawSubagentToolUseIdToToolUseId: Map<string, string>;
   subagents: Map<string, SubagentState>;
@@ -293,7 +302,8 @@ function resolveToolParentContext(
   }
 
   const parentKey = llmParentKey(parentToolUseId);
-  const activeLLM = state.activeLLMSpansByParent.get(parentKey);
+  const ended = state.pendingCallsByParent.get(parentKey)?.endTime !== undefined;
+  const activeLLM = ended ? undefined : state.activeLLMSpansByParent.get(parentKey);
   // Claude hook events can arrive before the assistant message that creates the
   // LLM turn span. In that case, keep the tool under the task/subagent context.
   return activeLLM?.ctx ?? getToolParentContext(state, input);
@@ -561,15 +571,15 @@ function trackToolUseContext(state: QueryState, message: ClaudeAgentSDKMessage):
   }
 }
 
-function emitLLMSpan(state: QueryState, messages: ClaudeAgentSDKMessage[], endTime: Date): void {
-  if (messages.length === 0) return;
+function emitLLMSpan(state: QueryState, call: PendingCall, endTime: Date): void {
+  const { messages } = call;
   const firstMessage = messages[0];
   const lastMessage = messages[messages.length - 1];
   if (firstMessage.type !== 'assistant' || !lastMessage.message) return;
 
   const parentToolUseId = firstMessage.parent_tool_use_id ?? null;
   const parentKey = llmParentKey(parentToolUseId);
-  const activeLLM = ensureActiveLLMSpan(state, parentToolUseId, state.currentMessageStartTime);
+  const activeLLM = ensureActiveLLMSpan(state, parentToolUseId, call.startTime);
   const model = getMessageModel(lastMessage, state.params.options);
   const span = activeLLM.span;
   setCommonModel(span, model);
@@ -601,33 +611,33 @@ function emitLLMSpan(state: QueryState, messages: ClaudeAgentSDKMessage[], endTi
       state.turnUsage[key] = (state.turnUsage[key] ?? 0) + (usage?.[key] ?? 0);
     }
   }
-  state.currentMessageStartTime = endTime;
 }
 
-function flushPendingLLMSpan(state: QueryState, endTime = new Date()): void {
-  if (state.pendingAssistantMessages.length === 0) return;
-  emitLLMSpan(state, state.pendingAssistantMessages, endTime);
-  state.pendingAssistantMessages = [];
+function flushPendingCall(state: QueryState, parentKey: string, now: Date): void {
+  const call = state.pendingCallsByParent.get(parentKey);
+  if (!call) return;
+  state.pendingCallsByParent.delete(parentKey);
+  emitLLMSpan(state, call, call.endTime ?? now);
+  state.lastCallEndTime = now;
 }
 
-function shouldFlushBeforeAssistantMessage(
-  state: QueryState,
-  message: ClaudeAgentSDKMessage,
-): boolean {
-  const pending = state.pendingAssistantMessages;
-  if (pending.length === 0) return false;
-  const first = pending[0];
-  const nextMessageId = message.message?.id;
-  if (nextMessageId && nextMessageId !== state.currentMessageId) return true;
-  return (
-    first.parent_tool_use_id !== message.parent_tool_use_id ||
-    getMessageModel(first, state.params.options) !== getMessageModel(message, state.params.options)
-  );
+// A message of another agent, or a result, doesn't show that these calls are over. Their spans stay
+// open until the agent's next call or its end, and then get the end time noted here.
+function notePendingCallsEnd(state: QueryState, now: Date, exceptParentKey?: string): void {
+  for (const [parentKey, call] of state.pendingCallsByParent) {
+    if (parentKey === exceptParentKey || call.endTime) continue;
+    call.endTime = now;
+    state.lastCallEndTime = now;
+  }
 }
 
-function updateCurrentMessageId(state: QueryState, message: ClaudeAgentSDKMessage): void {
+function isNewCall(state: QueryState, call: PendingCall, message: ClaudeAgentSDKMessage): boolean {
   const messageId = message.message?.id;
-  if (messageId) state.currentMessageId = messageId;
+  if (messageId && messageId !== call.messageId) return true;
+  return (
+    getMessageModel(call.messages[0], state.params.options) !==
+    getMessageModel(message, state.params.options)
+  );
 }
 
 function adjustPendingAssistantUsageFromResult(
@@ -635,12 +645,14 @@ function adjustPendingAssistantUsageFromResult(
   resultMessage: ClaudeAgentSDKMessage,
 ): void {
   const finalUsage = getUsage(resultMessage);
-  const lastMessage = state.pendingAssistantMessages.at(-1);
-  if (!finalUsage || !lastMessage?.message?.usage) return;
+  // Not a subagent's call, even if that answered last.
+  const messages = state.pendingCallsByParent.get(ROOT_LLM_PARENT_KEY)?.messages;
+  const lastMessage = messages?.at(-1);
+  if (!finalUsage || !messages || !lastMessage?.message?.usage) return;
 
   // The app already has this message, so the adjusted counts go on a copy.
   const lastUsage = { ...lastMessage.message.usage };
-  state.pendingAssistantMessages[state.pendingAssistantMessages.length - 1] = {
+  messages[messages.length - 1] = {
     ...lastMessage,
     message: { ...lastMessage.message, usage: lastUsage },
   };
@@ -670,30 +682,43 @@ function processMessage(
     return;
   }
 
+  if (message.type === 'system' && message.subtype === 'task_notification') {
+    // The SubagentStop hook can run before the app has read the subagent's last messages.
+    if (typeof message.tool_use_id === 'string') {
+      flushPendingCall(state, message.tool_use_id, new Date());
+    }
+    return;
+  }
+
   if (message.type === 'assistant') {
     const now = new Date();
     const messageId = message.message?.id;
-    if (messageId && messageId !== state.currentMessageId) {
-      flushPendingLLMSpan(state, now);
-      state.currentMessageId = messageId;
-      state.currentMessageStartTime = now;
-    } else if (shouldFlushBeforeAssistantMessage(state, message)) {
-      flushPendingLLMSpan(state, now);
-      updateCurrentMessageId(state, message);
-    } else {
-      updateCurrentMessageId(state, message);
+    const parentKey = llmParentKey(message.parent_tool_use_id);
+    notePendingCallsEnd(state, now, parentKey);
+    let call = state.pendingCallsByParent.get(parentKey);
+    if (call && isNewCall(state, call, message)) {
+      flushPendingCall(state, parentKey, now);
+      call = undefined;
     }
+    if (!call) {
+      call = { messages: [], startTime: messageId ? now : state.lastCallEndTime };
+      state.pendingCallsByParent.set(parentKey, call);
+    }
+    call.endTime = undefined;
+    call.messageId = messageId ?? call.messageId;
+    call.messages.push(message);
     if (message.message?.usage) {
-      ensureActiveLLMSpan(state, message.parent_tool_use_id ?? null, state.currentMessageStartTime);
+      ensureActiveLLMSpan(state, message.parent_tool_use_id ?? null, call.startTime);
     }
-    state.pendingAssistantMessages.push(message);
     return;
   }
 
   if (message.type === 'result') {
     const now = new Date();
     adjustPendingAssistantUsageFromResult(state, message);
-    flushPendingLLMSpan(state, now);
+    // Background subagents can go on after the result.
+    notePendingCallsEnd(state, now);
+    flushPendingCall(state, ROOT_LLM_PARENT_KEY, now);
     state.turnUsage = {};
     if (typeof message.result === 'string') {
       state.querySpan.setAttribute(OI_OUTPUT_VALUE, message.result);
@@ -712,7 +737,9 @@ function processMessage(
 
 function endInFlight(state: QueryState, status?: { code: SpanStatusCode; message?: string }): void {
   const now = new Date();
-  flushPendingLLMSpan(state, now);
+  for (const parentKey of [...state.pendingCallsByParent.keys()]) {
+    flushPendingCall(state, parentKey, now);
+  }
 
   for (const tool of state.tools.values()) {
     if (status) tool.span.setStatus(status);
@@ -764,10 +791,10 @@ function wrapQuery(
         const state: QueryState = {
           activeLLMSpansByParent: new Map(),
           agentIdToToolUseId: new Map(),
-          currentMessageStartTime: new Date(),
           ctx: trace.setSpan(parentCtx, querySpan),
+          lastCallEndTime: new Date(),
           params,
-          pendingAssistantMessages: [],
+          pendingCallsByParent: new Map(),
           querySpan,
           rawSubagentToolUseIdToToolUseId: new Map(),
           subagents: new Map(),

@@ -866,8 +866,8 @@ describe('Claude Agent SDK instrumentation', () => {
 
       assert.deepEqual(spans, [
         [1101, 1000, 100, 1],
-        [55_050, 50_000, 5_000, 40],
         [2202, 2000, 200, 29],
+        [55_050, 50_000, 5_000, 40],
       ]);
     });
 
@@ -944,6 +944,167 @@ describe('Claude Agent SDK instrumentation', () => {
         .getFinishedSpans()
         .filter((s) => s.name === 'anthropic.messages.create');
       assert.equal(spans.at(-1)?.attributes['llm.token_count.completion'], 29);
+    });
+
+    it('records one span per call when the messages of parallel agents interleave', async () => {
+      const a1 = call('msg_a1', [50, 50_000, 5_000], 'toolu_a');
+      const b1 = call('msg_b1', [60, 60_000, 6_000], 'toolu_b');
+      // A subagent of agent a.
+      const nested = call('msg_n1', [70, 70_000, 7_000], 'toolu_nested');
+      const spans = await recordedUsage([
+        call('msg_main_1', [1, 1000, 100, 10]),
+        a1,
+        b1,
+        a1,
+        nested,
+        result([1, 1000, 100, 10]),
+        b1,
+        nested,
+        a1,
+        call('msg_main_2', [2, 2000, 200]),
+        result([2, 2000, 200, 20]),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1101, 1000, 100, 10],
+        [2202, 2000, 200, 20],
+        [55_050, 50_000, 5_000, 1],
+        [66_060, 60_000, 6_000, 1],
+        [77_070, 70_000, 7_000, 1],
+      ]);
+    });
+
+    it("keeps the main loop's remaining output when a subagent answers before the result", async () => {
+      const spans = await recordedUsage([
+        call('msg_main_1', [1, 1000, 100]),
+        call('msg_main_2', [2, 2000, 200]),
+        call('msg_sub_1', [50, 50_000, 5_000], 'toolu_a'),
+        result([3, 3000, 300, 30]),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1101, 1000, 100, 1],
+        [2202, 2000, 200, 29],
+        [55_050, 50_000, 5_000, 1],
+      ]);
+    });
+
+    it('groups messages without an id per agent and starts a new call when the model changes', async () => {
+      const block = (parent: string, counts: Usage, model = 'claude-haiku-4-5') => {
+        const { message, ...rest } = call('unused', counts, parent);
+        return { ...rest, message: { ...message, id: undefined, model } };
+      };
+      const spans = await recordedUsage([
+        block('toolu_a', [1]),
+        block('toolu_b', [2]),
+        block('toolu_a', [1]),
+        block('toolu_b', [2]),
+        block('toolu_a', [3], 'claude-opus-4-7'),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1, 0, 0, 1],
+        [2, 0, 0, 1],
+        [3, 0, 0, 1],
+      ]);
+    });
+
+    it("exports a subagent's last call when the subagent ends, not when the query does", async () => {
+      const seen: number[] = [];
+      const llmSpans = () =>
+        exporter.getFinishedSpans().filter((s) => s.name === 'anthropic.messages.create').length;
+      const sdk = {
+        async *query(_params: QueryParams) {
+          yield call('msg_sub_1', [50], 'toolu_a');
+          seen.push(llmSpans());
+          yield { type: 'system', subtype: 'task_notification', tool_use_id: 'toolu_a' };
+          seen.push(llmSpans());
+        },
+      };
+      wireClaudeAgentSDKInstrumentation(sdk);
+      await exhaustQuery(sdk);
+
+      assert.deepEqual([...seen, llmSpans()], [0, 1, 1]);
+    });
+
+    for (const exit of ['ends', 'throws', 'is left early'] as const) {
+      it(`records every pending call once when the query ${exit}`, async () => {
+        const a1 = call('msg_a1', [50], 'toolu_a');
+        const b1 = call('msg_b1', [60], 'toolu_b');
+        const sdk = {
+          async *query(_params: QueryParams) {
+            yield* [call('msg_main_1', [1]), a1, b1, a1, b1];
+            if (exit === 'throws') throw new Error('aborted');
+            if (exit === 'is left early') yield { type: 'system', subtype: 'status' };
+          },
+        };
+        wireClaudeAgentSDKInstrumentation(sdk);
+        const run = async () => {
+          for await (const message of sdk.query({ prompt: 'hi' })) {
+            if ((message as { type: string }).type === 'system') break;
+          }
+        };
+        if (exit === 'throws') await assert.rejects(run, /aborted/);
+        else await run();
+
+        const prompts = exporter
+          .getFinishedSpans()
+          .filter((s) => s.name === 'anthropic.messages.create')
+          .map((s) => s.attributes['llm.token_count.prompt']);
+        assert.deepEqual(prompts, [1, 50, 60]);
+      });
+    }
+
+    it('ends a call after its last message, when another agent or the result follows', async () => {
+      const times: Record<string, [from: number, to: number]> = {};
+      const sdk = {
+        async *query(params: QueryParams) {
+          const a1 = call('msg_a1', [50], 'toolu_a');
+          const b1 = call('msg_b1', [60], 'toolu_b');
+          const agent = { tool_name: 'Agent', tool_input: {} };
+          await runHooks(params, 'PreToolUse', agent, 'toolu_a');
+          await runHooks(params, 'SubagentStart', { agent_id: 'agent-a' }, 'toolu_a');
+          const steps: [string, unknown][] = [
+            ['main', call('msg_main', [1])],
+            ['a, first block', a1],
+            ['b, first block', b1],
+            ['a, second block', a1],
+            ['b, second block', b1],
+            ['result', result([1])],
+          ];
+          for (const [name, message] of steps) {
+            await sleep(5);
+            const from = Date.now();
+            yield message;
+            times[name] = [from, Date.now()];
+            if (name === 'a, second block') {
+              const read = { agent_id: 'agent-a', tool_name: 'Read', tool_input: {} };
+              await runHooks(params, 'PreToolUse', read, 'toolu_read');
+              await runHooks(params, 'PostToolUse', read, 'toolu_read');
+            }
+          }
+          await sleep(5);
+        },
+      };
+      wireClaudeAgentSDKInstrumentation(sdk);
+      await exhaustQuery(sdk);
+
+      const spans = exporter.getFinishedSpans();
+      const llm = (prompt: number) =>
+        spans.filter((s) => s.attributes['llm.token_count.prompt'] === prompt);
+      const within = (ms: number, [from, to]: [number, number]) => ms >= from && ms <= to;
+      for (const [prompt, start, end] of [
+        [1, 'main', 'a, first block'],
+        [50, 'a, first block', 'b, second block'],
+        [60, 'b, first block', 'result'],
+      ] as const) {
+        assert.equal(llm(prompt).length, 1);
+        assert.ok(within(spanStartMs(llm(prompt)[0]), times[start]), `${prompt} start`);
+        assert.ok(within(spanEndMs(llm(prompt)[0]), times[end]), `${prompt} end`);
+      }
+      // The call went on after agent b's message, so its tool belongs to it.
+      const read = spans.find((s) => s.name === 'Read')!;
+      assert.equal(read.parentSpanId, llm(50)[0].spanContext().spanId);
     });
   });
 });
