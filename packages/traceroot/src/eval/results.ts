@@ -429,6 +429,10 @@ export class EvalRunResult {
         : null,
       runId: d.run_id ?? null,
       metadata: d.metadata ?? null,
+      // The runner writes these as save() does, so a run loaded from its file re-uploads with its
+      // policy and ownership. Null for a file written before they were recorded.
+      scorerSpecs: d.scorer_specs ?? null,
+      emittedMetrics: d.emitted_metrics ?? null,
     });
   }
 

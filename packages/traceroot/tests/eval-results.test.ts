@@ -170,6 +170,69 @@ describe('EvalRunResult.toJSON', () => {
   });
 });
 
+describe('the runner artifact shape: scorer policy and ownership', () => {
+  const specs = [
+    {
+      key: 'grade',
+      name: 'grade',
+      version: '1',
+      scorer_type: 'code',
+      value_type: 'numeric',
+      direction: 'higher_is_better',
+      threshold: 0.5,
+      output_type: 'score',
+      description: null,
+      metadata: null,
+    },
+  ];
+
+  it('reads the declared policy and the emitted-metric ownership back', () => {
+    const reloaded = EvalRunResult.fromJSON({
+      kind: 'eval_run',
+      evaluation_name: 'r',
+      cases: [],
+      metadata: { team: 'routing' },
+      scorer_specs: specs,
+      emitted_metrics: { grade: ['quality'], silent: [] },
+    });
+    assert.deepEqual(reloaded.scorerSpecs, specs);
+    // A scorer that ran and emitted nothing stays an empty list, not a missing key.
+    assert.deepEqual(reloaded.emittedMetrics, { grade: ['quality'], silent: [] });
+    assert.deepEqual(reloaded.metadata, { team: 'routing' });
+  });
+
+  it('keeps an empty ownership map apart from none at all', () => {
+    // {} is a run in which no scorer ran; null is a file that never recorded ownership.
+    const noScorer = EvalRunResult.fromJSON({
+      kind: 'eval_run',
+      evaluation_name: 'r',
+      cases: [],
+      emitted_metrics: {},
+    });
+    assert.deepEqual(noScorer.emittedMetrics, {});
+  });
+
+  it('an older runner artifact without them still loads', () => {
+    const older = EvalRunResult.fromJSON({
+      kind: 'eval_run',
+      evaluation_name: 'r',
+      cases: [
+        {
+          case_id: 'a',
+          scores: [{ scorer_name: 'acc', scorer_version: '1', value: 1, passed: true }],
+          scorer_errors: [],
+          task_error: null,
+        },
+      ],
+      upload: { status: 'uploaded', dashboard_url: null },
+    });
+    assert.equal(older.scorerSpecs, null);
+    assert.equal(older.emittedMetrics, null);
+    assert.equal(older.metadata, null);
+    assert.equal(older.caseCount, 1);
+  });
+});
+
 describe('counts block (Python parity)', () => {
   // Python results.py to_dict()/__str__ is the reference: the SDK derives no case-level
   // pass/fail, so the artifact must not carry a fabricated passed/failed verdict.
