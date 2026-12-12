@@ -8,8 +8,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
+import { format, inspect } from 'node:util';
 
-import { Dataset, EvalCompletionError, FakeTransport, evaluate } from '../src/eval';
+import { Dataset, EvalCompletionError, EvalRunResult, FakeTransport, evaluate } from '../src/eval';
 import {
   CANCEL_DRAIN_MS,
   CANCEL_SAVE_MS,
@@ -63,6 +64,8 @@ describe('completion never masks the real error', () => {
     assert.ok(!(err instanceof EvalCompletionError));
     // The completion failure is not lost either — it rides along as secondary context.
     assert.match(String((err as { completionError?: Error }).completionError?.message), /400/);
+    // A run that failed before closing isn't a finished run, so none is handed back.
+    assert.equal((err as { result?: unknown }).result, undefined);
   });
 
   it('a completion failure alone is one clear error', async () => {
@@ -82,6 +85,77 @@ describe('completion never masks the real error', () => {
     // The transport error is carried as data, not chained — one error, not a cause chain.
     assert.equal(err.cause, undefined);
     assert.ok(err.completionError instanceof Error);
+  });
+
+  it('a completion failure hands back the run it could not close', async () => {
+    // Every case ran, so the run exists in full: the caller can still save it.
+    const err = await evaluate({
+      name: 'r',
+      dataset: ds(3),
+      task: echo,
+      scorers: [ok],
+      transport: new BrokenFinish(),
+    }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err instanceof EvalCompletionError);
+    assert.equal(
+      err.message,
+      'the evaluation ran but the run could not be finalized on the platform: ' +
+        "Error: HTTP 400: /complete rejected the payload. The run stays 'running' until a retry " +
+        'completes it.',
+    );
+    const result = err.result;
+    assert.ok(result instanceof EvalRunResult);
+    assert.deepEqual(
+      result.itemResults.map((it) => [it.caseId, it.scores.map((s) => s.value)]),
+      [
+        ['c0', [1]],
+        ['c1', [1]],
+        ['c2', [1]],
+      ],
+    );
+    assert.equal(result.dataset?.caseCount, 3);
+    assert.ok(result.localRunId.startsWith('run_'));
+    assert.deepEqual(result.uploadState, {
+      status: 'uploaded',
+      dashboardUrl: null,
+      failedResultCount: 0,
+      unconfirmedResultCount: 0,
+      closeConfirmed: false,
+    });
+  });
+
+  it('keeps the run it hands back off the error, so logging or copying the error leaves it out', async () => {
+    // The run holds every case's input and output. Logging or reporting the error must not carry
+    // them: `%o` and `showHidden` print non-enumerable own properties, and error reporters copy
+    // every own property name.
+    const data = new Dataset('d');
+    data.upsert({ input: { note: 'case-payload-7f3a' }, id: 'c0', expected: null });
+    const err = await evaluate({
+      name: 'r',
+      dataset: data,
+      task: echo,
+      scorers: [ok],
+      transport: new BrokenFinish(),
+    }).then(
+      () => null,
+      (e) => e,
+    );
+    assert.ok(err instanceof EvalCompletionError);
+    // Still there for a caller that asks for it.
+    assert.deepEqual(err.result?.itemResults[0].output, { note: 'case-payload-7f3a' });
+    // Not even a non-enumerable property of the error itself.
+    assert.ok(!Object.getOwnPropertyNames(err).includes('result'));
+    assert.ok(!JSON.stringify(err).includes('case-payload-7f3a'));
+    assert.ok(!JSON.stringify({ ...err }).includes('case-payload-7f3a'));
+    assert.ok(!inspect(err, { depth: Infinity }).includes('case-payload-7f3a'));
+    assert.ok(!inspect(err, { showHidden: true, depth: Infinity }).includes('case-payload-7f3a'));
+    assert.ok(!format('%o', err).includes('case-payload-7f3a')); // console.log('%o', err)
+    const copy: Record<string, unknown> = {};
+    for (const k of Object.getOwnPropertyNames(err)) copy[k] = Reflect.get(err, k);
+    assert.ok(!JSON.stringify(copy).includes('case-payload-7f3a'));
   });
 });
 
