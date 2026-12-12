@@ -1,7 +1,7 @@
 // Integration: a LOCAL runner run of an eval module that instruments the real `openai` client
 // against an in-process OpenAI-compatible server. Covers streamed usage, a retried call, an
-// aborted stream, a wrapper LLM span (context propagation), concurrent cases
-// and task vs scorer attribution, with nothing sent to traceroot.
+// aborted stream, a stream the server drops, a wrapper LLM span (context propagation),
+// concurrent cases and task vs scorer attribution, with nothing sent to traceroot.
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -149,6 +149,17 @@ async function task(x: any) {
     void part;
     aborted.controller.abort();
   }
+  const cut = await client.chat.completions.create({
+    model: 'fake-model',
+    stream: true,
+    stream_options: { include_usage: true },
+    messages: [{ role: 'user', content: 'cut:' + x.q }],
+  });
+  try {
+    for await (const part of cut) void part;
+  } catch {
+    // the server dropped the connection mid-stream
+  }
   return 'done';
 }
 
@@ -232,9 +243,10 @@ describe('local runner, real openai client', () => {
     assert.equal(done.status, 'completed', JSON.stringify(done));
     assert.ok(Date.now() - started < 10_000, 'no case hung');
 
-    // plain + stream + retry + nested (wrapper not counted) carry usage; the aborted stream does not.
+    // plain + stream + retry + nested (wrapper not counted) carry usage; the aborted and the
+    // dropped stream do not.
     const expected = (k: number) => ({
-      task: bucket(5, 4, 15 * k, 15 * k),
+      task: bucket(6, 4, 15 * k, 15 * k),
       scorers: bucket(1, 1, 16 * k, 1 * k),
     });
     const cases = Object.fromEntries(
@@ -247,7 +259,7 @@ describe('local runner, real openai client', () => {
       .map((l) => JSON.parse(l));
     for (const line of lines) assert.deepEqual(line.usage, cases[line.case_id]);
     assert.deepEqual(done.usage, {
-      task: bucket(10, 8, 165, 165),
+      task: bucket(12, 8, 165, 165),
       scorers: bucket(2, 2, 176, 11),
     });
 
@@ -256,7 +268,7 @@ describe('local runner, real openai client', () => {
       requests.every((r) => r === 'POST /v1/chat/completions'),
       requests.join(', '),
     );
-    assert.equal(requests.length, 2 * 7);
+    assert.equal(requests.length, 2 * 8);
     assert.ok(
       fetched.every((u) => u === `${baseUrl}/v1/chat/completions`),
       fetched.join(', '),

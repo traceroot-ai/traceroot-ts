@@ -21,6 +21,7 @@ import {
   makeRunResult,
   runSuite,
 } from '../src/eval';
+import { CANCEL_SAVE_MS } from '../src/eval/engine';
 import {
   CaseUsageRecorder,
   collector,
@@ -922,5 +923,61 @@ describe('a run with no finished case', () => {
     const [event, runDoc] = await cancelledRunUsage('');
     assert.equal(event, null);
     assert.equal(runDoc, null);
+  });
+});
+
+describe('a run cancelled after a case finished', () => {
+  it("keeps that case's usage, and is saved without waiting for a stalled case", async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'usage-cancel-'));
+    const evalFile = join(dir, 'cancel_eval.ts');
+    const src = join(__dirname, '..', 'src').replace(/\\/g, '/');
+    const otelApi = require.resolve('@opentelemetry/api').replace(/\\/g, '/');
+    writeFileSync(
+      evalFile,
+      `import { trace } from '${otelApi}';
+       import { TraceRoot } from '${src}/traceroot';
+       import { Evaluation } from '${src}/eval';
+       TraceRoot.initialize({ instrumentModules: { openaiAgents: { setTraceProcessors() {} } } });
+       const call = (prompt: number) =>
+         trace.getTracer('app').startSpan('llm', { attributes: {
+           'openinference.span.kind': 'LLM',
+           'llm.token_count.prompt': prompt, 'llm.token_count.completion': 1 } }).end();
+       async function task(id: unknown) {
+         call(10);
+         if (id === 'stalled') await new Promise((r) => setTimeout(r, 60_000).unref());
+         return id;
+       }
+       function judged() { call(20); return 1; }
+       export const e = new Evaluation({ name: 'cancelled', task, scorers: [judged],
+         dataset: [{ id: 'done', input: 'done' }, { id: 'stalled', input: 'stalled' }] });`,
+    );
+    const controller = new AbortController();
+    let abortedAt = 0;
+    const events: Record<string, unknown>[] = [];
+    await runSuite(
+      [evalFile],
+      { reporting: false, out_dir: join(dir, 'runs'), max_concurrency: 2 },
+      new Emitter((ln) => {
+        const event = JSON.parse(ln);
+        events.push(event);
+        if (event.type !== 'case_completed') return;
+        abortedAt = performance.now();
+        controller.abort();
+      }),
+      controller.signal,
+    );
+    assert.ok(performance.now() - abortedAt < CANCEL_SAVE_MS, 'the run was saved in time');
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const done = events.find((e) => e.type === 'evaluation_completed') as Record<string, any>;
+    assert.equal(done.status, 'incomplete');
+    assert.equal(done.counts.cases, 1);
+    const usage = { task: reported(1, 10, 1), scorers: reported(1, 20, 1) };
+    assert.deepEqual(done.usage, usage);
+    const runDoc = JSON.parse(readFileSync(done.artifact.run, 'utf8'));
+    assert.deepEqual(runDoc.usage, usage);
+    assert.deepEqual(
+      runDoc.cases.map((c: Record<string, unknown>) => [c.case_id, c.usage]),
+      [['done', usage]],
+    );
   });
 });
