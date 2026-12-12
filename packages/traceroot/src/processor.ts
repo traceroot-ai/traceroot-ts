@@ -16,6 +16,7 @@ import {
   TRACE_METADATA,
 } from './constants';
 import { PROJECT_ID_ATTR, projectIdFromContext } from './project-id';
+import { inLocalEval } from './local-eval';
 import type { Redact } from './types';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -122,6 +123,11 @@ export class TraceRootSpanProcessor implements SpanProcessor {
   private readonly _dropSpansWithoutProjectId: boolean;
   private readonly _exportSpan?: (span: ReadableSpan) => boolean;
 
+  // Spans started in a local evaluation run's cases (see local-eval.ts), never exported. Those are
+  // normally non-recording already; this catches one started through a provider that came up only
+  // after its case began, e.g. a case a cancelled run stopped waiting for.
+  private readonly _localEvalSpans = new WeakSet<object>();
+
   constructor(
     inner: SpanProcessor, // ← WIDENED
     opts: TraceRootSpanProcessorOptions = {},
@@ -136,6 +142,10 @@ export class TraceRootSpanProcessor implements SpanProcessor {
   }
 
   onStart(span: Span, parentContext: Context): void {
+    if (inLocalEval()) {
+      this._localEvalSpans.add(span);
+      return;
+    }
     span.setAttributes({
       'traceroot.sdk.name': SDK_NAME,
       'traceroot.sdk.version': SDK_VERSION,
@@ -230,6 +240,7 @@ export class TraceRootSpanProcessor implements SpanProcessor {
   }
 
   onEnd(span: ReadableSpan): void {
+    if (this._localEvalSpans.has(span)) return;
     // Invariant: children must be started before their parent ends. A child span
     // started after onEnd runs here loses the map-based ancestry lookup for
     // NonRecordingSpan parents (no attribute fallback exists for those).
