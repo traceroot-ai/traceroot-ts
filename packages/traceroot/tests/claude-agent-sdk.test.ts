@@ -766,4 +766,159 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.equal(llmSpans[1].attributes['llm.token_count.prompt_details.cache_read'], 20);
     assert.equal(llmSpans[1].attributes['llm.token_count.prompt_details.cache_creation'], 30);
   });
+
+  describe('usage split between LLM spans and result messages', () => {
+    type Usage = [input: number, cacheRead?: number, cacheCreation?: number, output?: number];
+
+    const usage = ([input, cacheRead, cacheCreation, output = 1]: Usage) => ({
+      input_tokens: input,
+      output_tokens: output,
+      cache_read_input_tokens: cacheRead,
+      cache_creation_input_tokens: cacheCreation,
+    });
+    const call = (id: string, counts: Usage, parent: string | null = null) => ({
+      type: 'assistant',
+      parent_tool_use_id: parent,
+      message: {
+        id,
+        role: 'assistant',
+        model: 'claude-haiku-4-5',
+        usage: usage(counts),
+        content: [{ type: 'text', text: id }],
+      },
+    });
+    const result = (counts: Usage, subtype = 'success') => ({
+      type: 'result',
+      subtype,
+      usage: usage(counts),
+    });
+
+    // Replays a message stream and returns [prompt, cacheRead, cacheCreation, output] per LLM span.
+    async function recordedUsage(messages: unknown[]) {
+      const sdk = {
+        async *query(_params: QueryParams) {
+          yield* messages;
+        },
+      };
+      wireClaudeAgentSDKInstrumentation(sdk);
+      await exhaustQuery(sdk);
+      return exporter
+        .getFinishedSpans()
+        .filter((s) => s.name === 'anthropic.messages.create')
+        .map(({ attributes }) => [
+          attributes['llm.token_count.prompt'] ?? 0,
+          attributes['llm.token_count.prompt_details.cache_read'] ?? 0,
+          attributes['llm.token_count.prompt_details.cache_creation'] ?? 0,
+          attributes['llm.token_count.completion'] ?? 0,
+        ]);
+    }
+
+    it('counts each call once over a multi-turn query', async () => {
+      const spans = await recordedUsage([
+        call('msg_1', [1, 1000, 100]),
+        call('msg_2', [2, 2000, 200]),
+        // Parallel tool calls: one response, several messages, the same usage on each.
+        call('msg_2', [2, 2000, 200]),
+        call('msg_3', [3, 3000, 300]),
+        result([6, 6000, 600, 60]),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1101, 1000, 100, 1],
+        [2202, 2000, 200, 1],
+        [3303, 3000, 300, 58],
+      ]);
+    });
+
+    it('gives the last call the cache tokens that no call reported', async () => {
+      const spans = await recordedUsage([
+        call('msg_1', [1, 1000, 100]),
+        call('msg_2', [2]),
+        result([3, 3000, 300, 30]),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1101, 1000, 100, 1],
+        [2202, 2000, 200, 29],
+      ]);
+    });
+
+    it('treats cache counts of 0 on the messages as not reported when the result has more', async () => {
+      const spans = await recordedUsage([
+        call('msg_1', [1, 0, 0]),
+        call('msg_2', [2, 0, 0]),
+        result([3, 3000, 300, 30]),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1, 0, 0, 1],
+        [3302, 3000, 300, 29],
+      ]);
+    });
+
+    it('keeps subagent calls out of the result total', async () => {
+      const spans = await recordedUsage([
+        call('msg_main_1', [1, 1000, 100]),
+        call('msg_sub_1', [50, 50_000, 5_000, 40], 'toolu_agent_1'),
+        call('msg_main_2', [2]),
+        result([3, 3000, 300, 30]),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1101, 1000, 100, 1],
+        [55_050, 50_000, 5_000, 40],
+        [2202, 2000, 200, 29],
+      ]);
+    });
+
+    it('keeps the counts of a background subagent call that is pending when the result arrives', async () => {
+      const spans = await recordedUsage([
+        call('msg_main_1', [1, 1000, 100, 10]),
+        call('msg_sub_1', [50, 50_000, 5_000, 3], 'toolu_agent_1'),
+        result([1, 1000, 100, 10]),
+        call('msg_sub_2', [60, 60_000, 6_000, 3], 'toolu_agent_1'),
+        result([0, 0, 0, 0]),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1101, 1000, 100, 10],
+        [55_050, 50_000, 5_000, 3],
+        [66_060, 60_000, 6_000, 3],
+      ]);
+    });
+
+    it('matches each result to the calls of its own turn', async () => {
+      const spans = await recordedUsage([
+        call('msg_1', [1, 1000, 100]),
+        call('msg_2', [2, 2000, 200]),
+        result([3, 3000, 300, 30]),
+        call('msg_3', [3, 3000, 300]),
+        call('msg_4', [4]),
+        result([7, 7000, 700, 70]),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1101, 1000, 100, 1],
+        [2202, 2000, 200, 29],
+        [3303, 3000, 300, 1],
+        [4404, 4000, 400, 69],
+      ]);
+    });
+
+    it('never lowers a call below its own counts when an error result covers less', async () => {
+      const spans = await recordedUsage([
+        call('msg_1', [1, 1000, 100]),
+        call('msg_2', [2, 2000, 200]),
+        result([1, 1000, 100, 10], 'error_max_budget_usd'),
+        call('msg_3', [3, 3000, 300]),
+        result([0, 0, 0, 0], 'error_during_execution'),
+      ]);
+
+      assert.deepEqual(spans, [
+        [1101, 1000, 100, 1],
+        [2202, 2000, 200, 9],
+        [3303, 3000, 300, 1],
+      ]);
+    });
+  });
 });

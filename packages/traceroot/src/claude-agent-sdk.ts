@@ -90,7 +90,6 @@ type ActiveLLMSpanState = {
 };
 
 type QueryState = {
-  accumulatedOutputTokens: number;
   activeLLMSpansByParent: Map<string, ActiveLLMSpanState>;
   agentIdToToolUseId: Map<string, string>;
   currentMessageStartTime: Date;
@@ -104,6 +103,8 @@ type QueryState = {
   toolUseToParent: Map<string, string | null>;
   tools: Map<string, ToolState>;
   tracer: ReturnType<typeof trace.getTracer>;
+  // What main-loop LLM spans have recorded since the last result message.
+  turnUsage: ClaudeUsage;
 };
 
 // Use the global symbol registry so duplicated package copies still avoid double wrapping.
@@ -123,6 +124,13 @@ const LLM_TOKEN_ATTRIBUTES = {
   CACHE_READ: 'llm.token_count.prompt_details.cache_read',
   CACHE_CREATION: 'llm.token_count.prompt_details.cache_creation',
 } as const;
+
+// Counts that may be incomplete on assistant messages and are completed from the result message.
+const RESULT_USAGE_KEYS = [
+  'output_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+] as const;
 
 const GEN_AI_ATTRIBUTES = {
   RESPONSE_MODEL: 'gen_ai.response.model',
@@ -587,7 +595,12 @@ function emitLLMSpan(state: QueryState, messages: ClaudeAgentSDKMessage[], endTi
   span.setStatus({ code: SpanStatusCode.OK });
   span.end(endTime);
   state.activeLLMSpansByParent.delete(parentKey);
-  state.accumulatedOutputTokens += getUsage(lastMessage)?.output_tokens ?? 0;
+  if (!parentToolUseId) {
+    const usage = getUsage(lastMessage);
+    for (const key of RESULT_USAGE_KEYS) {
+      state.turnUsage[key] = (state.turnUsage[key] ?? 0) + (usage?.[key] ?? 0);
+    }
+  }
   state.currentMessageStartTime = endTime;
 }
 
@@ -624,24 +637,16 @@ function adjustPendingAssistantUsageFromResult(
   if (state.pendingAssistantMessages.length === 0) return;
 
   const finalUsage = getUsage(resultMessage);
-  if (!finalUsage) return;
-  const finalOutputTokens = finalUsage?.output_tokens;
-  if (finalOutputTokens === undefined) return;
-
   const lastMessage = state.pendingAssistantMessages[state.pendingAssistantMessages.length - 1];
   const lastUsage = lastMessage?.message?.usage;
-  if (!lastUsage) return;
+  if (!finalUsage || !lastUsage) return;
 
-  const remainingOutputTokens = finalOutputTokens - state.accumulatedOutputTokens;
-  if (remainingOutputTokens >= 0) {
-    lastUsage.output_tokens = remainingOutputTokens;
-  }
-
-  if (finalUsage.cache_read_input_tokens !== undefined) {
-    lastUsage.cache_read_input_tokens = finalUsage.cache_read_input_tokens;
-  }
-  if (finalUsage.cache_creation_input_tokens !== undefined) {
-    lastUsage.cache_creation_input_tokens = finalUsage.cache_creation_input_tokens;
+  // A result's usage is the sum over one turn of the main loop, without subagents. The last call
+  // gets what earlier spans haven't recorded, but never less than its own message reports: the
+  // result of a failed query can leave calls out.
+  for (const key of RESULT_USAGE_KEYS) {
+    const remaining = (finalUsage[key] ?? 0) - (state.turnUsage[key] ?? 0);
+    if (remaining > (lastUsage[key] ?? 0)) lastUsage[key] = remaining;
   }
 }
 
@@ -685,6 +690,7 @@ function processMessage(
     const now = new Date();
     adjustPendingAssistantUsageFromResult(state, message);
     flushPendingLLMSpan(state, now);
+    state.turnUsage = {};
     if (typeof message.result === 'string') {
       state.querySpan.setAttribute(OI_OUTPUT_VALUE, message.result);
     }
@@ -752,7 +758,6 @@ function wrapQuery(
           querySpan.setAttribute(OI_INPUT_VALUE, params.prompt);
 
         const state: QueryState = {
-          accumulatedOutputTokens: 0,
           activeLLMSpansByParent: new Map(),
           agentIdToToolUseId: new Map(),
           currentMessageStartTime: new Date(),
@@ -765,6 +770,7 @@ function wrapQuery(
           toolUseToParent: new Map(),
           tools: new Map(),
           tracer,
+          turnUsage: {},
         };
 
         const modifiedParams = {
