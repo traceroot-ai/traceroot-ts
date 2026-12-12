@@ -40,6 +40,9 @@ export interface WiredIntegrations {
    *  is wired; an auto-wired require hook patches only once it fires, which it never does for a
    *  module loaded as an ES module import. */
   patched(): boolean;
+  /** Whether the app had already patched one of those modules. Patching it again does nothing, so
+   *  its calls keep going to the app's own provider, where TraceRoot never sees them. */
+  missesCalls(): boolean;
 }
 
 interface PatchableDefinition {
@@ -47,9 +50,36 @@ interface PatchableDefinition {
   files?: Array<{ patch: (this: unknown, exports: unknown, version?: string) => unknown }>;
 }
 
-/** Subclass an instrumentation so `onPatch` runs whenever one of its module hooks patches a
- *  module. Same seam as the Anthropic fallback: the definitions returned by init(). */
-function withPatchSignal(Base: InstrumentationCtor, onPatch: () => void): InstrumentationCtor {
+// The modules TraceRoot patched, to tell its own patch from one the app made.
+const _patchedHere = new WeakSet<object>();
+
+const isObject = (value: unknown): value is object =>
+  (typeof value === 'object' || typeof value === 'function') && value !== null;
+
+/** Notes that TraceRoot is patching `module`, and returns whether the app already had. */
+function claimPatch(module: unknown): boolean {
+  if (!isObject(module) || _patchedHere.has(module)) return false;
+  _patchedHere.add(module);
+  return (module as { openInferencePatched?: unknown }).openInferencePatched === true;
+}
+
+/** Whether a package has patched any module. An ES module namespace can't carry the mark
+ *  {@link claimPatch} reads, so this is what tells that one was patched. */
+function packagePatched(pkg: string): boolean {
+  try {
+    const isPatched = OPENINFERENCE_LOADERS[pkg]?.().isPatched;
+    return typeof isPatched === 'function' && isPatched() === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Subclass an instrumentation so `onPatch` runs with the module whenever one of its module hooks
+ *  patches one. Same seam as the Anthropic fallback: the definitions returned by init(). */
+function withPatchSignal(
+  Base: InstrumentationCtor,
+  onPatch: (module: unknown) => void,
+): InstrumentationCtor {
   const Initializing = Base as unknown as new () => InstrumentationWithManualPatch & {
     init(): unknown;
   };
@@ -63,14 +93,14 @@ function withPatchSignal(Base: InstrumentationCtor, onPatch: () => void): Instru
         const patch = definition?.patch;
         if (definition && patch) {
           definition.patch = function (exports, version) {
-            onPatch();
+            onPatch(exports);
             return patch.call(this, exports, version);
           };
         }
         for (const file of definition?.files ?? []) {
           const filePatch = file.patch;
           file.patch = function (exports, version) {
-            onPatch();
+            onPatch(exports);
             return filePatch.call(this, exports, version);
           };
         }
@@ -154,8 +184,10 @@ export function wireInstrumentations(
     const instrs: Instrumentation[] = [];
     let count = 0;
     let patched = false;
-    const onPatch = (): void => {
+    let missesCalls = false;
+    const onPatch = (module: unknown): void => {
       patched = true;
+      if (claimPatch(module)) missesCalls = true;
     };
     for (const [key, [pkg, exportName]] of Object.entries(OPENINFERENCE_PACKAGES)) {
       const Ctor = loadInstrumentation(pkg, exportName);
@@ -168,11 +200,12 @@ export function wireInstrumentations(
     if (instrs.length > 0) {
       registerInstrumentations({ instrumentations: instrs });
     }
-    return { count, patched: () => patched };
+    return { count, patched: () => patched, missesCalls: () => missesCalls };
   }
 
   const instrs: Instrumentation[] = [];
   const keys: string[] = [];
+  let missesCalls = false;
 
   for (const [key, [pkg, exportName]] of Object.entries(OPENINFERENCE_PACKAGES)) {
     const moduleRef = instrumentModules[key as keyof typeof OPENINFERENCE_PACKAGES];
@@ -183,6 +216,9 @@ export function wireInstrumentations(
     }
     const instr = new Ctor();
     instrs.push(instr);
+    const byTheApp =
+      claimPatch(moduleRef) || (!_instrumentedProviders.has(key) && packagePatched(pkg));
+    if (byTheApp && isLlmIntegration(key)) missesCalls = true;
     instr.manuallyInstrument(moduleRef);
     keys.push(key);
     _instrumentedProviders.add(key);
@@ -210,5 +246,5 @@ export function wireInstrumentations(
     registerInstrumentations({ instrumentations: instrs });
   }
   // Each module was patched as it was wired above.
-  return { count: wired, patched: () => wired > 0 };
+  return { count: wired, patched: () => wired > 0, missesCalls: () => missesCalls };
 }

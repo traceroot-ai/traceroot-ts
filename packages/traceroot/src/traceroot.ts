@@ -5,8 +5,10 @@ import {
   DiagConsoleLogger,
   DiagLogLevel,
   propagation,
+  ROOT_CONTEXT,
   trace,
 } from '@opentelemetry/api';
+import { isTracingSuppressed, suppressTracing } from '@opentelemetry/core';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import {
@@ -77,9 +79,16 @@ function globalTracerDelegate(): unknown {
  * collector, then wires the integrations initialize() was asked for against it, as a reported run
  * would. Nothing it records leaves the process. Any failure leaves the run as it was before
  * capture existed: no provider, no integrations, usage not recorded.
+ *
+ * So does an app that registered its own context manager. Recording lifts the tracing suppression a
+ * local run sets, and with a context manager that suppression reaches the app's own providers too,
+ * so lifting it would let them export the run's LLM calls, prompts included.
  */
 function startUsageCapture(options: InitializeOptions): void {
   if (_captureProvider !== undefined) return;
+  if (context.with(suppressTracing(ROOT_CONTEXT), () => isTracingSuppressed(context.active()))) {
+    return;
+  }
   const provider = new NodeTracerProvider();
   provider.addSpanProcessor(usageCollector);
   provider.register();
@@ -491,7 +500,8 @@ export class TraceRoot {
 
   /**
    * @internal Whether an evaluation run should record its cases' LLM calls: the provider its spans
-   * reach carries the usage collector, and at least one LLM integration was wired against it.
+   * reach carries the usage collector, at least one LLM integration was wired against it, and the
+   * app hadn't patched one of their modules first, which would keep its calls out of sight.
    * `local` selects the local capture provider, else the exporting one.
    */
   static _usageCapturable(local: boolean): boolean {
@@ -499,7 +509,9 @@ export class TraceRoot {
     const integrations = local ? _captureIntegrations : _exportIntegrations;
     return (
       provider !== undefined &&
-      (integrations?.count ?? 0) > 0 &&
+      integrations !== undefined &&
+      integrations.count > 0 &&
+      !integrations.missesCalls() &&
       globalTracerDelegate() === provider
     );
   }
