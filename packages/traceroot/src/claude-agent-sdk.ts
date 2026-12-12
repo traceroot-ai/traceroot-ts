@@ -634,12 +634,16 @@ function adjustPendingAssistantUsageFromResult(
   state: QueryState,
   resultMessage: ClaudeAgentSDKMessage,
 ): void {
-  if (state.pendingAssistantMessages.length === 0) return;
-
   const finalUsage = getUsage(resultMessage);
-  const lastMessage = state.pendingAssistantMessages[state.pendingAssistantMessages.length - 1];
-  const lastUsage = lastMessage?.message?.usage;
-  if (!finalUsage || !lastUsage) return;
+  const lastMessage = state.pendingAssistantMessages.at(-1);
+  if (!finalUsage || !lastMessage?.message?.usage) return;
+
+  // The app already has this message, so the adjusted counts go on a copy.
+  const lastUsage = { ...lastMessage.message.usage };
+  state.pendingAssistantMessages[state.pendingAssistantMessages.length - 1] = {
+    ...lastMessage,
+    message: { ...lastMessage.message, usage: lastUsage },
+  };
 
   // A result's usage is the sum over one turn of the main loop, without subagents. The last call
   // gets what earlier spans haven't recorded, but never less than its own message reports: the

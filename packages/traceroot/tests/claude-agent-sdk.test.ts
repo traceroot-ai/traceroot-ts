@@ -920,5 +920,30 @@ describe('Claude Agent SDK instrumentation', () => {
         [3303, 3000, 300, 1],
       ]);
     });
+
+    it('leaves the messages the app receives unchanged', async () => {
+      const deepFreeze = <T>(value: T): T => {
+        if (value && typeof value === 'object') Object.values(value).forEach(deepFreeze);
+        return Object.freeze(value);
+      };
+      const sent = [call('msg_1', [1, 1000, 100]), call('msg_2', [2]), result([3, 3000, 300, 30])];
+      const before = structuredClone(sent);
+      const received: unknown[] = [];
+      const sdk = {
+        async *query(_params: QueryParams) {
+          yield* sent;
+        },
+      };
+      wireClaudeAgentSDKInstrumentation(sdk);
+
+      // An app may freeze what it receives, for example by keeping it in a store.
+      for await (const message of sdk.query({ prompt: 'hi' })) received.push(deepFreeze(message));
+
+      assert.deepEqual(received, before);
+      const spans = exporter
+        .getFinishedSpans()
+        .filter((s) => s.name === 'anthropic.messages.create');
+      assert.equal(spans.at(-1)?.attributes['llm.token_count.completion'], 29);
+    });
   });
 });
