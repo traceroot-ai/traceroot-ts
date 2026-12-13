@@ -376,6 +376,72 @@ describe('what counts as an LLM call', () => {
     );
   });
 
+  for (const [attrs, calls] of [
+    [{ 'openinference.span.kind': 'EMBEDDING' }, 1],
+    [{ 'openinference.span.kind': 'DECISION' }, 1],
+    [{ 'traceroot.span.type': 'decision' }, 1],
+    [{ 'gen_ai.operation.name': 'chat' }, 1],
+    [{ 'gen_ai.operation.name': 'embeddings' }, 1],
+    [{ 'operation.name': 'ai.embedMany.doEmbed docs' }, 1],
+    [{ 'gen_ai.request.model': 'm' }, 1],
+    // The kind a span declares comes before what its other attributes suggest.
+    [{ 'traceroot.span.type': 'span', 'openinference.span.kind': 'LLM' }, 0],
+    [{ 'openinference.span.kind': 'CHAIN', 'llm.model_name': 'm' }, 0],
+    [{ 'operation.name': 'ai.embedMany', 'gen_ai.request.model': 'm' }, 0],
+    [{ 'gen_ai.operation.name': 'invoke_agent', 'gen_ai.request.model': 'm' }, 0],
+    [{ 'gen_ai.operation.name': 'retrieval' }, 0],
+  ] as Array<[Attributes, number]>) {
+    it(`counts ${JSON.stringify(attrs)} as ${calls}, as TraceRoot stores it`, async () => {
+      const rec = new CaseUsageRecorder();
+      withUsageScope(rec, 'task', () => span(attrs).end());
+      assert.equal((await rec.finish()).task.llm_calls, calls);
+    });
+  }
+
+  it('counts an embedding seen twice once, with an output of 0', async () => {
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      const embedding = { 'openinference.span.kind': 'EMBEDDING', 'llm.token_count.prompt': 9 };
+      const framework = span(embedding);
+      span(embedding, framework).end();
+      framework.end();
+      // The Vercel AI SDK's own, whose tokens are on both of its spans.
+      const operation = span({ 'operation.name': 'ai.embedMany', 'ai.usage.tokens': 5 });
+      span({ 'operation.name': 'ai.embedMany.doEmbed', 'ai.usage.tokens': 5 }, operation).end();
+      operation.end();
+    });
+    assert.deepEqual((await rec.finish()).task, reported(2, 14, 0));
+  });
+
+  it("reads a decision's own token counts", async () => {
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () =>
+      span({
+        'openinference.span.kind': 'DECISION',
+        'decision.token_count.input': 12,
+        'decision.token_count.output': 4,
+      }).end(),
+    );
+    assert.deepEqual((await rec.finish()).task, reported(1, 12, 4));
+  });
+
+  it("leaves out the totals on an agent's step, as TraceRoot does", async () => {
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      const step = span({
+        'gen_ai.operation.name': 'agent_step',
+        'gen_ai.request.model': 'm',
+        'gen_ai.usage.input_tokens': 20,
+        'llm.cost.total': 0.5,
+      });
+      const tool = span({ 'openinference.span.kind': 'TOOL' }, step);
+      llm({ 'llm.token_count.prompt': 20 }, tool).end();
+      for (const s of [tool, step]) s.end();
+    });
+    const { task } = await rec.finish();
+    assert.deepEqual([task.llm_calls, task.input_tokens, task.cost], [1, 20, null]);
+  });
+
   it('counts a call that stays open over a sub-agent as a call of its own', async () => {
     // Google ADK 1.39 and 2.9 run a tool, and the agent it calls, inside the model call that asked
     // for it: three calls here, and each is counted.
@@ -797,9 +863,37 @@ describe('engine: local runs', () => {
     assert.equal(result.itemResults[0].usage, null);
   });
 
-  it('is null when only a non-LLM integration was wired', async () => {
+  it('reads decisions when only the integration that makes them was wired', async () => {
     armLocalCapture({ typeSafe: { TypeSafeClient: class {} } });
-    assert.equal(TraceRoot._usageCaptured(true), false);
+    assert.equal(TraceRoot._startUsageCapture(true), true);
+    assert.equal(TraceRoot._usageCaptured(true), true);
+  });
+
+  it('counts every call and all its attributes, whatever the environment limits', async () => {
+    process.env['OTEL_TRACES_SAMPLER'] = 'always_off';
+    process.env['OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT'] = '128';
+    try {
+      armLocalCapture();
+      const result = await evaluate({
+        name: 'limits',
+        local: true,
+        dataset: [{ id: 'x', input: 1 }],
+        task: () => {
+          const s = trace.getTracer('app').startSpan('llm');
+          s.setAttribute('openinference.span.kind', 'LLM');
+          for (let i = 0; i < 300; i++) s.setAttribute(`llm.input_messages.${i}.content`, 'hi');
+          s.setAttribute('llm.token_count.prompt', 7);
+          s.end();
+          return 1;
+        },
+        scorers: [() => 1],
+      });
+      const task = result.itemResults[0].usage?.task;
+      assert.deepEqual([task?.llm_calls, task?.input_tokens], [1, 7]);
+    } finally {
+      delete process.env['OTEL_TRACES_SAMPLER'];
+      delete process.env['OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT'];
+    }
   });
 
   it('is null, not zero, when the run was not armed (no capture provider)', async () => {

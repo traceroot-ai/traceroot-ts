@@ -28,12 +28,7 @@ const OPENINFERENCE_PACKAGES = {
 // already traced (which would nest an LLM span inside an LLM span).
 const _instrumentedProviders = new Set<string>();
 
-// TypeSafe emits decision spans, never LLM calls, so wiring it alone does not make an eval run's
-// LLM usage readable.
-const NOT_LLM_INTEGRATIONS = new Set(['typeSafe']);
-const isLlmIntegration = (key: string): boolean => !NOT_LLM_INTEGRATIONS.has(key);
-
-/** The LLM integrations one initialize() wired. */
+/** The integrations one initialize() wired. Each makes model calls readable. */
 export interface WiredIntegrations {
   /** How many were wired. */
   count: number;
@@ -74,8 +69,7 @@ let _watching = false;
 export function watchInstrumentations(): void {
   if (_watching) return;
   _watching = true;
-  for (const [key, [pkg, exportName]] of Object.entries(OPENINFERENCE_PACKAGES)) {
-    if (!isLlmIntegration(key)) continue;
+  for (const [pkg, exportName] of Object.values(OPENINFERENCE_PACKAGES)) {
     try {
       const { prototype } = OPENINFERENCE_LOADERS[pkg]()[exportName] as {
         prototype: { patch(...args: unknown[]): unknown };
@@ -212,7 +206,7 @@ function loadInstrumentation(pkg: string, exportName: string): InstrumentationCt
  * All OpenInference instrumentations are lazy-loaded via require() so that
  * missing peer dependencies don't crash initialization.
  *
- * Returns the LLM integrations it wired.
+ * Returns the integrations it wired.
  */
 export function wireInstrumentations(
   instrumentModules: InitializeOptions['instrumentModules'],
@@ -234,8 +228,8 @@ export function wireInstrumentations(
         if (claimPatch(module)) patchedByApp.add(pkg);
       };
       if (Ctor) {
-        instrs.push(new (isLlmIntegration(key) ? withPatchSignal(Ctor, onPatch) : Ctor)());
-        if (isLlmIntegration(key)) count += 1;
+        instrs.push(new (withPatchSignal(Ctor, onPatch))());
+        count += 1;
         _instrumentedProviders.add(key);
       }
     }
@@ -246,7 +240,6 @@ export function wireInstrumentations(
   }
 
   const instrs: Instrumentation[] = [];
-  const keys: string[] = [];
 
   for (const [key, [pkg, exportName]] of Object.entries(OPENINFERENCE_PACKAGES)) {
     const moduleRef = instrumentModules[key as keyof typeof OPENINFERENCE_PACKAGES];
@@ -259,13 +252,12 @@ export function wireInstrumentations(
     instrs.push(instr);
     const byTheApp =
       claimPatch(moduleRef) || (!_instrumentedProviders.has(key) && packagePatched(pkg));
-    if (byTheApp && isLlmIntegration(key)) patchedByApp.add(pkg);
+    if (byTheApp) patchedByApp.add(pkg);
     instr.manuallyInstrument(moduleRef);
-    keys.push(key);
     _instrumentedProviders.add(key);
   }
 
-  let wired = keys.filter(isLlmIntegration).length;
+  let wired = instrs.length;
   if (instrumentModules.claudeAgentSDK) {
     wireClaudeAgentSDKInstrumentation(instrumentModules.claudeAgentSDK);
     wired += 1;

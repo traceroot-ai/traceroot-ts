@@ -11,7 +11,7 @@ import {
 } from '@opentelemetry/api';
 import { isTracingSuppressed, suppressTracing } from '@opentelemetry/core';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
-import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { AlwaysOnSampler, NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import {
   OpenInferenceBatchSpanProcessor,
   OpenInferenceSimpleSpanProcessor,
@@ -94,7 +94,12 @@ function contextManagerRegistered(): boolean {
  */
 function prepareUsageCapture(options: InitializeOptions): void {
   if (_captureProvider !== undefined) return;
-  const provider = new NodeTracerProvider();
+  // It counts every call whatever the environment says about sampling, and a long conversation can't
+  // push a call's token counts off its span.
+  const provider = new NodeTracerProvider({
+    sampler: new AlwaysOnSampler(),
+    spanLimits: { attributeCountLimit: Infinity },
+  });
   provider.addSpanProcessor(usageCollector);
   _captureProvider = provider;
   if (globalTracerDelegate() !== NO_PROVIDER || contextManagerRegistered()) return;
@@ -517,7 +522,7 @@ export class TraceRoot {
 
   /**
    * @internal Whether an evaluation run should record its cases' LLM calls: the provider its spans
-   * reach carries the usage collector, at least one LLM integration was wired against it, and none
+   * reach carries the usage collector, at least one integration was wired against it, and none
    * of their libraries sends its calls elsewhere because the app had instrumented it first.
    * `local` selects the local capture provider, else the exporting one.
    */

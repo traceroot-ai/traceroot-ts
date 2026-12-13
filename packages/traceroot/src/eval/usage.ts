@@ -6,14 +6,14 @@
 // provider the run's spans reach, keys every span started inside a scope by its span id. When the
 // case completes, its ended LLM calls are summed per role.
 //
-// Each model call counts once. A model-call span (LLM) wraps a call only when that call is reached
-// without passing a TOOL or AGENT span. A span that wraps a call is not a call of its own: two
-// instrumentors on one call count once, and a step around several calls counts as those calls. A
-// call beneath a tool or an agent is another call, made while the span above it stayed open, so that
-// span is a call of its own if it reported usage or a price, and isn't counted if it reported
-// neither. A counted call that reported no tokens, or no price, takes them from its nearest LLM
-// ancestor when that ancestor wraps this call and no other. TraceRoot applies this rule to the same
-// spans when it ingests them, and the Python SDK counts the same way.
+// Each model call counts once, embeddings and decisions included. A model-call span wraps a call
+// only when that call is reached without passing a TOOL or AGENT span. A span that wraps a call is
+// not a call of its own: two instrumentors on one call count once, and a step around several calls
+// counts as those calls. A call beneath a tool or an agent is another call, made while the span
+// above it stayed open, so that span is a call of its own if it reported usage or a price, and
+// isn't counted if it reported neither. A counted call that reported no tokens, or no price, takes
+// them from its nearest LLM ancestor when that ancestor wraps this call and no other. TraceRoot
+// applies this rule to the same spans when it ingests them, and the Python SDK counts the same way.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Attributes, Context } from '@opentelemetry/api';
@@ -30,7 +30,7 @@ export type UsageRole = 'task' | 'scorer';
  * bound. A count is 0 exactly when its sum is null, and never above `llm_calls`.
  */
 export interface UsageBucket {
-  /** Counted LLM calls. */
+  /** Counted model calls: LLM calls, embeddings and decisions. */
   llm_calls: number;
   input_tokens: number | null;
   llm_calls_with_input_tokens: number;
@@ -77,72 +77,137 @@ interface CallReading {
   cost: number | null;
 }
 
-// First present convention wins per field; conventions are never summed.
+// First present convention wins per field; conventions are never summed. These are the attributes
+// TraceRoot reads, in its order.
 const INPUT_KEYS = [
   'llm.token_count.prompt',
   'gen_ai.usage.input_tokens',
-  'ai.usage.promptTokens',
+  'gen_ai.usage.prompt_tokens',
+  'decision.token_count.input',
   'ai.usage.inputTokens',
+  'ai.usage.promptTokens',
 ];
 const OUTPUT_KEYS = [
   'llm.token_count.completion',
   'gen_ai.usage.output_tokens',
-  'ai.usage.completionTokens',
+  'gen_ai.usage.completion_tokens',
+  'decision.token_count.output',
   'ai.usage.outputTokens',
+  'ai.usage.completionTokens',
 ];
+// The Vercel AI SDK reports an embedding's tokens here, on the operation around it as well.
+const EMBEDDING_INPUT_KEYS = [...INPUT_KEYS, 'ai.usage.tokens'];
 const TOTAL_KEYS = ['llm.token_count.total'];
 const CACHE_READ_KEYS = [
   'llm.token_count.prompt_details.cache_read',
+  'gen_ai.usage.cache_read.input_tokens',
   'gen_ai.usage.cache_read_input_tokens',
+  'gen_ai.usage.input_cached_tokens',
+  'gen_ai.usage.details.cache_read_tokens',
+  'gen_ai.usage.cache_read_tokens',
+  'gen_ai.usage.details.cache_read_input_tokens',
+  'ai.usage.cachedInputTokens',
+  'ai.usage.inputTokenDetails.cacheReadTokens',
 ];
 const CACHE_WRITE_KEYS = [
   'llm.token_count.prompt_details.cache_write',
   'llm.token_count.prompt_details.cache_creation',
+  'gen_ai.usage.cache_creation.input_tokens',
   'gen_ai.usage.cache_creation_input_tokens',
+  'gen_ai.usage.cache_write_input_tokens',
+  'gen_ai.usage.details.cache_write_tokens',
+  'gen_ai.usage.details.cache_creation_input_tokens',
+  'ai.usage.inputTokenDetails.cacheWriteTokens',
 ];
-const REASONING_KEYS = ['llm.token_count.completion_details.reasoning'];
+const REASONING_KEYS = [
+  'llm.token_count.completion_details.reasoning',
+  'gen_ai.usage.reasoning_tokens',
+  'gen_ai.usage.output_details.reasoning_tokens',
+  'gen_ai.usage.details.reasoning_tokens',
+  'ai.usage.outputTokenDetails.reasoningTokens',
+  'ai.usage.reasoningTokens',
+];
 const COST_KEYS = ['llm.cost.total'];
 
-// The Vercel AI SDK's provider-call operations. Its spans carry no OpenInference kind until the
-// export path maps them, and a local run has no export path, so the kind is read from the
-// operation name the same way that mapping reads it ("ai.generateText.doGenerate <functionId>").
-const VERCEL_LLM_OPERATIONS = new Set([
-  'ai.generateText.doGenerate',
-  'ai.generateObject.doGenerate',
-  'ai.streamText.doStream',
-  'ai.streamObject.doStream',
-]);
-// Its tool calls, and the operations around its provider calls, which that mapping makes agents.
-const VERCEL_TOOL_AND_AGENT_OPERATIONS = new Set([
-  'ai.toolCall',
-  'ai.generateText',
-  'ai.generateObject',
-  'ai.streamText',
-  'ai.streamObject',
-]);
+/** The kinds TraceRoot tells apart here: a model call, work of its own, and any other span. It
+ *  stores an embedding as an LLM call, and a decision is a model call too. */
+type SpanKind = 'LLM' | 'TOOL' | 'AGENT' | 'SPAN';
 
-function vercelOperation(attrs: Attributes): string | undefined {
-  const operation = attrs['operation.name'];
-  return typeof operation === 'string' ? operation.split(' ')[0] : undefined;
+const TYPE_KINDS: Record<string, SpanKind> = {
+  LLM: 'LLM',
+  DECISION: 'LLM',
+  TOOL: 'TOOL',
+  AGENT: 'AGENT',
+  SPAN: 'SPAN',
+  EVALUATION: 'SPAN',
+  TASK: 'SPAN',
+  SCORER: 'SPAN',
+};
+const OPENINFERENCE_KINDS: Record<string, SpanKind> = {
+  LLM: 'LLM',
+  EMBEDDING: 'LLM',
+  DECISION: 'LLM',
+  TOOL: 'TOOL',
+  AGENT: 'AGENT',
+  CHAIN: 'SPAN',
+};
+// The Vercel AI SDK's operations. Its spans carry no OpenInference kind until the export path maps
+// them, and a local run has no export path, so the kind is read from the operation name the same way
+// that mapping reads it ("ai.generateText.doGenerate <functionId>").
+const VERCEL_KINDS: Record<string, SpanKind> = {
+  'ai.generateText': 'AGENT',
+  'ai.generateText.doGenerate': 'LLM',
+  'ai.generateObject': 'AGENT',
+  'ai.generateObject.doGenerate': 'LLM',
+  'ai.streamText': 'AGENT',
+  'ai.streamText.doStream': 'LLM',
+  'ai.streamObject': 'AGENT',
+  'ai.streamObject.doStream': 'LLM',
+  'ai.embed': 'SPAN',
+  'ai.embed.doEmbed': 'LLM',
+  'ai.embedMany': 'SPAN',
+  'ai.embedMany.doEmbed': 'LLM',
+  'ai.toolCall': 'TOOL',
+};
+const GEN_AI_KINDS: Record<string, SpanKind> = {
+  chat: 'LLM',
+  text_completion: 'LLM',
+  embeddings: 'LLM',
+  execute_tool: 'TOOL',
+  invoke_agent: 'AGENT',
+};
+const MODEL_KEYS = [
+  'gen_ai.system',
+  'gen_ai.request.model',
+  'llm.model_name',
+  'traceroot.llm.model',
+];
+const TOOL_KEYS = ['gen_ai.tool.call.arguments', 'gen_ai.tool.call.result'];
+
+const upper = (attrs: Attributes, key: string): string => String(attrs[key]).toUpperCase();
+const genAiOperation = (attrs: Attributes): string =>
+  String(attrs['gen_ai.operation.name']).toLowerCase();
+const vercelOperation = (attrs: Attributes): string =>
+  String(attrs['operation.name'] ?? attrs['ai.operationId']).split(' ')[0];
+
+/** The span's kind, read from the attributes TraceRoot reads it from, in the same order. */
+function spanKind(attrs: Attributes): SpanKind {
+  const kind =
+    TYPE_KINDS[upper(attrs, SpanAttributes.SPAN_TYPE)] ??
+    OPENINFERENCE_KINDS[upper(attrs, OI_SPAN_KIND)] ??
+    VERCEL_KINDS[vercelOperation(attrs)] ??
+    GEN_AI_KINDS[genAiOperation(attrs)];
+  if (kind !== undefined) return kind;
+  if (MODEL_KEYS.some((key) => attrs[key])) return 'LLM';
+  return TOOL_KEYS.some((key) => attrs[key] !== undefined) ? 'TOOL' : 'SPAN';
 }
 
-/** An LLM call: OpenInference kind LLM. AGENT / CHAIN / TOOL spans never count, even when they
- *  carry aggregate tokens. */
-function isLlmCall(attrs: Attributes): boolean {
-  const kind = attrs[OI_SPAN_KIND];
-  if (kind !== undefined) return kind === 'LLM';
-  const operation = vercelOperation(attrs);
-  return operation !== undefined && VERCEL_LLM_OPERATIONS.has(operation);
-}
-
-/** A tool or an agent, by the attributes, and in the order, that TraceRoot reads a span's kind from. */
-function isToolOrAgent(attrs: Attributes): boolean {
-  const kind = attrs[SpanAttributes.SPAN_TYPE] ?? attrs[OI_SPAN_KIND];
-  if (kind !== undefined) return ['TOOL', 'AGENT'].includes(String(kind).toUpperCase());
-  const genAi = attrs['gen_ai.operation.name'];
-  if (genAi !== undefined) return genAi === 'execute_tool' || genAi === 'invoke_agent';
-  const operation = vercelOperation(attrs);
-  return operation !== undefined && VERCEL_TOOL_AND_AGENT_OPERATIONS.has(operation);
+function isEmbedding(attrs: Attributes): boolean {
+  return (
+    upper(attrs, OI_SPAN_KIND) === 'EMBEDDING' ||
+    genAiOperation(attrs) === 'embeddings' ||
+    vercelOperation(attrs).endsWith('.doEmbed')
+  );
 }
 
 function tokenCount(v: unknown): number | null {
@@ -185,9 +250,14 @@ function counted(call: CallReading, wrapper: CallReading | null): CallReading {
   return { ...tokens, cost: price(call) ?? (wrapper === null ? null : price(wrapper)) };
 }
 
-function readCall(attrs: Attributes): CallReading {
-  const input = first(attrs, INPUT_KEYS, tokenCount);
-  const output = first(attrs, OUTPUT_KEYS, tokenCount);
+/** What a model-call span reported. An embedding has no output, so its output is 0 once it reports
+ *  its input. A span for an agent or one of its steps repeats the usage of the calls beneath it, so
+ *  it reads as having reported nothing. */
+function readCall(span: Attributes): CallReading {
+  const attrs = ['invoke_agent', 'agent_step'].includes(genAiOperation(span)) ? {} : span;
+  const embedding = isEmbedding(attrs);
+  const input = first(attrs, embedding ? EMBEDDING_INPUT_KEYS : INPUT_KEYS, tokenCount);
+  const output = first(attrs, OUTPUT_KEYS, tokenCount) ?? (embedding && input !== null ? 0 : null);
   const reported = first(attrs, TOTAL_KEYS, tokenCount);
   return {
     input,
@@ -324,8 +394,9 @@ export class CaseUsageRecorder {
   _ended(spanId: string, role: UsageRole, attrs: Attributes): void {
     this.open.delete(spanId);
     if (this.closed) return;
-    if (isLlmCall(attrs)) this.calls.set(spanId, { role, reading: readCall(attrs) });
-    else if (isToolOrAgent(attrs)) this.nestedWork.add(spanId);
+    const kind = spanKind(attrs);
+    if (kind === 'LLM') this.calls.set(spanId, { role, reading: readCall(attrs) });
+    else if (kind !== 'SPAN') this.nestedWork.add(spanId);
   }
 
   /** Stop recording; spans that have not ended by now are not counted. Idempotent. */
