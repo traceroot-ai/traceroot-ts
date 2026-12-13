@@ -913,7 +913,7 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     throw err;
   }
   // Whether to record each case's LLM calls from their spans (see TraceRoot._usageCapturable).
-  const captureUsage = TraceRoot._usageCapturable(local);
+  const captureUsage = TraceRoot._startUsageCapture(local);
 
   const identity: RunIdentity = {
     name,
