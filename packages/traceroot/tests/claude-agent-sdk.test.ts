@@ -990,9 +990,9 @@ describe('Claude Agent SDK instrumentation', () => {
     });
 
     it('groups messages without an id per agent and starts a new call when the model changes', async () => {
-      const block = (parent: string, counts: Usage, model = 'claude-haiku-4-5') => {
+      const block = (parent: string, counts: Usage, model = 'claude-haiku-4-5', id?: string) => {
         const { message, ...rest } = call('unused', counts, parent);
-        return { ...rest, message: { ...message, id: undefined, model } };
+        return { ...rest, message: { ...message, id, model } };
       };
       const spans = await recordedUsage([
         block('toolu_a', [1]),
@@ -1000,12 +1000,16 @@ describe('Claude Agent SDK instrumentation', () => {
         block('toolu_a', [1]),
         block('toolu_b', [2]),
         block('toolu_a', [3], 'claude-opus-4-7'),
+        block('toolu_c', [4], undefined, 'msg_c1'),
+        block('toolu_c', [4]),
+        block('toolu_c', [4], undefined, 'msg_c1'),
       ]);
 
       assert.deepEqual(spans, [
         [1, 0, 0, 1],
         [2, 0, 0, 1],
         [3, 0, 0, 1],
+        [4, 0, 0, 1],
       ]);
     });
 
@@ -1025,6 +1029,89 @@ describe('Claude Agent SDK instrumentation', () => {
       await exhaustQuery(sdk);
 
       assert.deepEqual([...seen, llmSpans()], [0, 1, 1]);
+    });
+
+    it("leaves the other agents' calls open when one subagent ends", async () => {
+      const main = call('msg_main', [1]);
+      const b1 = call('msg_b1', [60], 'toolu_b');
+      const spans = await recordedUsage([
+        main,
+        call('msg_a1', [50], 'toolu_a'),
+        b1,
+        { type: 'system', subtype: 'task_notification', tool_use_id: 'toolu_a' },
+        main,
+        b1,
+        result([1]),
+      ]);
+
+      assert.deepEqual(
+        spans.map(([prompt]) => prompt),
+        [50, 1, 60],
+      );
+    });
+
+    describe('Agent SDK versions without task notifications', () => {
+      const toolResult = (toolUseId: string, output?: object) => ({
+        type: 'user',
+        parent_tool_use_id: null,
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId }] },
+        tool_use_result: output,
+      });
+
+      it('records every call of an app that exits at the last result without closing the query', async () => {
+        const turn = (n: number) => [
+          call(`msg_main_${n}a`, [n]),
+          call(`msg_sub_${n}`, [n * 10], `toolu_${n}`),
+          toolResult(`toolu_${n}`),
+          call(`msg_main_${n}b`, [n * 100]),
+          result([n * 101]),
+        ];
+        const messages = [...turn(1), ...turn(2)];
+        const sdk = {
+          async *query(_params: QueryParams) {
+            yield* messages;
+          },
+        };
+        wireClaudeAgentSDKInstrumentation(sdk);
+        const iterator = sdk.query({ prompt: 'hi' })[Symbol.asyncIterator]();
+        for (const _message of messages) await iterator.next();
+
+        const prompts = exporter
+          .getFinishedSpans()
+          .map((s) => s.attributes['llm.token_count.prompt']);
+        assert.deepEqual(prompts, [10, 1, 100, 20, 2, 200]);
+      });
+
+      it('holds no calls of finished subagents', async () => {
+        let open = 0;
+        provider.addSpanProcessor({
+          onStart: (span) => void (span.name === 'anthropic.messages.create' && open++),
+          onEnd: (span) => void (span.name === 'anthropic.messages.create' && open--),
+          forceFlush: async () => {},
+          shutdown: async () => {},
+        });
+        const openAfterEach: number[] = [];
+        const sdk = {
+          async *query(_params: QueryParams) {
+            for (let i = 0; i < 3; i++) {
+              yield call(`msg_sub_${i}`, [50], `toolu_${i}`);
+              yield toolResult(`toolu_${i}`, { status: 'completed' });
+              openAfterEach.push(open);
+            }
+          },
+        };
+        wireClaudeAgentSDKInstrumentation(sdk);
+        await exhaustQuery(sdk);
+
+        assert.deepEqual(openAfterEach, [0, 0, 0]);
+      });
+
+      it('keeps the call of a subagent that moves to the background in one span', async () => {
+        const a1 = call('msg_a1', [50], 'toolu_a');
+        const spans = await recordedUsage([a1, toolResult('toolu_a', { isAsync: true }), a1]);
+
+        assert.equal(spans.length, 1);
+      });
     });
 
     for (const exit of ['ends', 'throws', 'is left early'] as const) {
