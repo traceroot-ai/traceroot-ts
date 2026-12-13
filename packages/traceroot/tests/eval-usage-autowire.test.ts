@@ -37,7 +37,7 @@ afterEach(() => {
 describe('auto-wired integrations', () => {
   it('is null when an auto-wired integration never patched a module', async () => {
     autoWireLocalCapture();
-    assert.equal(TraceRoot._usageCapturable(true), true, 'wired');
+    assert.equal(TraceRoot._startUsageCapture(true), true, 'wired');
     const result = await evaluate({
       name: 'never-patched',
       local: true,

@@ -24,6 +24,7 @@ import { constants } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { watchInstrumentations } from '../instrumentation';
 import { SDK_VERSION } from '../processor';
 import { TraceRoot } from '../traceroot';
 import { Evaluation } from './evaluation';
@@ -510,6 +511,8 @@ export async function runSuite(
     // in-process (an exporter-less provider) instead of returning disabled.
     TraceRoot._armUsageCapture();
   }
+  // Also before discovery, since an eval module may instrument a library itself.
+  watchInstrumentations();
 
   emitter.emit({
     type: 'hello',

@@ -5,6 +5,7 @@ import {
   DiagConsoleLogger,
   DiagLogLevel,
   propagation,
+  ProxyTracerProvider,
   ROOT_CONTEXT,
   trace,
 } from '@opentelemetry/api';
@@ -24,6 +25,7 @@ import {
   _resetProcessorState,
 } from './processor';
 import { wireInstrumentations, type WiredIntegrations } from './instrumentation';
+import { setIntegrationProvider } from './integration-tracer';
 import { DEFAULT_FLUSH_AT, DEFAULT_FLUSH_INTERVAL_SEC, DEFAULT_TIMEOUT_SEC } from './constants';
 import { _resetObserveState } from './observe';
 import {
@@ -60,7 +62,8 @@ let _exportTarget: ExportTarget | undefined;
 // LLM integrations wired against _provider; an eval run reads usage only through one.
 let _exportIntegrations: WiredIntegrations | undefined;
 // Set by the local eval runner before it imports eval modules: a disabled initialize() then builds
-// _captureProvider, which exports nothing and whose only processor records LLM usage.
+// _captureProvider, which exports nothing and whose only processor records LLM usage. It is
+// registered when a run starts.
 let _usageCaptureArmed = false;
 let _captureProvider: NodeTracerProvider | undefined;
 let _captureIntegrations: WiredIntegrations | undefined;
@@ -74,44 +77,51 @@ function globalTracerDelegate(): unknown {
     : globalProvider;
 }
 
+// What a proxy delegates to while no provider is registered.
+const NO_PROVIDER = new ProxyTracerProvider().getDelegate();
+
+/** Whether a context manager is registered. Without one, suppressing tracing has no effect. */
+function contextManagerRegistered(): boolean {
+  return context.with(suppressTracing(ROOT_CONTEXT), () => isTracingSuppressed(context.active()));
+}
+
 /**
- * Local eval runs only. Registers an exporter-less provider whose single processor is the usage
- * collector, then wires the integrations initialize() was asked for against it, as a reported run
- * would. Nothing it records leaves the process. Any failure leaves the run as it was before
- * capture existed: no provider, no integrations, usage not recorded.
- *
- * So does an app that registered its own context manager. Recording lifts the tracing suppression a
- * local run sets, and with a context manager that suppression reaches the app's own providers too,
- * so lifting it would let them export the run's LLM calls, prompts included.
+ * Local eval runs only. Wires the integrations initialize() was asked for, as a reported run would,
+ * to a provider with no exporter whose single processor is the usage collector. Nothing it records
+ * leaves the process. An app that already has an OpenTelemetry of its own gets none wired, since
+ * its run records no usage (see {@link registerUsageCapture}). Any failure leaves the run as it was
+ * before capture existed: no provider, no integrations, usage not recorded.
  */
-function startUsageCapture(options: InitializeOptions): void {
+function prepareUsageCapture(options: InitializeOptions): void {
   if (_captureProvider !== undefined) return;
-  if (context.with(suppressTracing(ROOT_CONTEXT), () => isTracingSuppressed(context.active()))) {
-    return;
-  }
   const provider = new NodeTracerProvider();
   provider.addSpanProcessor(usageCollector);
-  provider.register();
-  if (globalTracerDelegate() !== provider) {
-    // Another provider was registered first, so spans would never reach the collector. Wiring
-    // integrations into that provider could export, so leave them unwired.
-    void provider.shutdown().catch(() => {});
-    return;
-  }
   _captureProvider = provider;
+  if (globalTracerDelegate() !== NO_PROVIDER || contextManagerRegistered()) return;
+  setIntegrationProvider(provider);
   try {
-    _captureIntegrations = wireInstrumentations(options.instrumentModules);
+    _captureIntegrations = wireInstrumentations(options.instrumentModules, provider);
   } catch (err) {
-    trace.disable();
-    context.disable();
-    propagation.disable();
-    void provider.shutdown().catch(() => {});
+    setIntegrationProvider(undefined);
     _captureProvider = undefined;
-    _captureIntegrations = undefined;
+    void provider.shutdown().catch(() => {});
     console.warn(
       `[traceroot] LLM usage is not recorded for this local run: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+/**
+ * As a local run starts, registers the capture provider globally, unless the app registered a
+ * context manager. This waits for the run because an app can do that after TraceRoot.initialize().
+ * Recording lifts the tracing suppression a local run sets, and with a context manager that
+ * suppression reaches the app's own providers too, so lifting it would let them export the run's
+ * LLM calls, prompts included. That app's run stays suppressed and records no usage. So does the
+ * run of an app that registered only a provider: it keeps the global slot, and the context manager
+ * registered here makes the suppression reach it.
+ */
+function registerUsageCapture(): void {
+  if (_captureProvider !== undefined && !contextManagerRegistered()) _captureProvider.register();
 }
 
 export interface ExportTarget {
@@ -237,7 +247,7 @@ export class TraceRoot {
     if (!_isInitialized) _redact = options.redact;
     if (!enabled) {
       // An explicit `enabled: false` opts out, as it would leave a reported run uninstrumented.
-      if (_usageCaptureArmed && options.enabled !== false) startUsageCapture(options);
+      if (_usageCaptureArmed && options.enabled !== false) prepareUsageCapture(options);
       return;
     }
 
@@ -469,6 +479,7 @@ export class TraceRoot {
       _exportIntegrations = undefined;
       _captureProvider = undefined;
       _captureIntegrations = undefined;
+      setIntegrationProvider(undefined);
       _setInternalMode(false);
       _resetObserveState();
 
@@ -498,10 +509,16 @@ export class TraceRoot {
     _usageCaptureArmed = true;
   }
 
+  /** @internal Called as an evaluation run starts. Returns {@link _usageCapturable}. */
+  static _startUsageCapture(local: boolean): boolean {
+    if (local) registerUsageCapture();
+    return TraceRoot._usageCapturable(local);
+  }
+
   /**
    * @internal Whether an evaluation run should record its cases' LLM calls: the provider its spans
-   * reach carries the usage collector, at least one LLM integration was wired against it, and the
-   * app hadn't patched one of their modules first, which would keep its calls out of sight.
+   * reach carries the usage collector, at least one LLM integration was wired against it, and none
+   * of their libraries sends its calls elsewhere because the app had instrumented it first.
    * `local` selects the local capture provider, else the exporting one.
    */
   static _usageCapturable(local: boolean): boolean {
@@ -511,7 +528,7 @@ export class TraceRoot {
       provider !== undefined &&
       integrations !== undefined &&
       integrations.count > 0 &&
-      !integrations.missesCalls() &&
+      !integrations.missesCalls(provider) &&
       globalTracerDelegate() === provider
     );
   }
@@ -540,6 +557,7 @@ export function _resetForTesting(): void {
   _usageCaptureArmed = false;
   _captureProvider = undefined;
   _captureIntegrations = undefined;
+  setIntegrationProvider(undefined);
   _setInternalMode(false);
   _resetTraceIdState();
   _resetProjectIdState();

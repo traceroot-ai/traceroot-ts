@@ -1,4 +1,4 @@
-// Per-case LLM usage: the bucket math and null rules, leaf-only counting, task vs scorer
+// Per-case LLM usage: the bucket math and null rules, which spans count, task vs scorer
 // attribution, isolation between concurrent cases, and when capture counts as active.
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
@@ -339,7 +339,7 @@ describe('usage buckets', () => {
 });
 
 describe('what counts as an LLM call', () => {
-  it('counts only leaf LLM spans: a wrapper with an LLM descendant is not counted', async () => {
+  it('counts two spans for one call once', async () => {
     const rec = new CaseUsageRecorder();
     withUsageScope(rec, 'task', () => {
       const wrapper = llm({ 'llm.token_count.prompt': 100, 'llm.token_count.completion': 10 });
@@ -374,6 +374,94 @@ describe('what counts as an LLM call', () => {
       task,
       bucket({ ...reported(1, 11, 7), cost: 0.001, llm_calls_with_cost: 1, currency: 'USD' }),
     );
+  });
+
+  it('counts a call that stays open over a sub-agent as a call of its own', async () => {
+    // Google ADK 1.39 and 2.9 run a tool, and the agent it calls, inside the model call that asked
+    // for it: three calls here, and each is counted.
+    const reply = {
+      'llm.token_count.prompt': 1000,
+      'llm.token_count.completion': 100,
+      'llm.cost.total': 0.25,
+    };
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      const asks = llm(reply);
+      const tool = span({ 'openinference.span.kind': 'TOOL' }, asks);
+      const run = span({ 'openinference.span.kind': 'CHAIN' }, tool);
+      const agent = span({ 'openinference.span.kind': 'AGENT' }, run);
+      const answers = llm(reply, agent);
+      for (const s of [answers, agent, run, tool, asks]) s.end();
+      llm(reply).end();
+    });
+    const { task } = await rec.finish();
+    assert.deepEqual(
+      task,
+      bucket({ ...reported(3, 3000, 300), cost: 0.75, llm_calls_with_cost: 3, currency: 'USD' }),
+    );
+  });
+
+  for (const attrs of [
+    { 'openinference.span.kind': 'TOOL' },
+    { 'openinference.span.kind': 'AGENT' },
+    { 'gen_ai.operation.name': 'execute_tool' },
+    { 'gen_ai.operation.name': 'invoke_agent' },
+    { 'operation.name': 'ai.toolCall weather' },
+    { 'operation.name': 'ai.generateText' },
+  ]) {
+    it(`takes a call beneath ${Object.values(attrs)[0]} for another call`, async () => {
+      const rec = new CaseUsageRecorder();
+      withUsageScope(rec, 'task', () => {
+        // Each is seen twice: by a framework, which has the usage, and by its client.
+        const outer = llm({ 'llm.token_count.prompt': 5, 'llm.token_count.completion': 3 });
+        llm({}, outer).end();
+        const nested = span(attrs, outer);
+        const inner = llm(
+          { 'llm.token_count.prompt': 20, 'llm.token_count.completion': 10 },
+          nested,
+        );
+        llm({}, inner).end();
+        for (const s of [inner, nested, outer]) s.end();
+        // One that reported nothing has nothing to borrow from above the tool or the agent.
+        const above = llm({ 'llm.token_count.prompt': 5, 'llm.token_count.completion': 3 });
+        const between = span(attrs, above);
+        llm({}, between).end();
+        for (const s of [between, above]) s.end();
+      });
+      const { task } = await rec.finish();
+      assert.deepEqual(task, { ...reported(3, 30, 16), llm_calls: 4 });
+    });
+  }
+
+  it('counts a span whose calls are all beneath a tool only if it reported something', async () => {
+    for (const [attrs, calls] of [
+      [{}, 1],
+      [{ 'llm.cost.total': 0 }, 1],
+      [{ 'llm.token_count.prompt': 5 }, 2],
+      [{ 'llm.cost.total': 0.5 }, 2],
+    ] as Array<[Attributes, number]>) {
+      const rec = new CaseUsageRecorder();
+      withUsageScope(rec, 'task', () => {
+        const outer = llm(attrs);
+        const tool = span({ 'openinference.span.kind': 'TOOL' }, outer);
+        llm({ 'llm.token_count.prompt': 20 }, tool).end();
+        for (const s of [tool, outer]) s.end();
+      });
+      assert.equal((await rec.finish()).task.llm_calls, calls, JSON.stringify(attrs));
+    }
+  });
+
+  it("keeps a call left open by its client's span when only the framework reported it", async () => {
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      const framework = llm({ 'llm.token_count.prompt': 5 });
+      const client = llm({}, framework);
+      const tool = span({ 'openinference.span.kind': 'TOOL' }, client);
+      llm({ 'llm.token_count.prompt': 20 }, tool).end();
+      for (const s of [tool, client, framework]) s.end();
+    });
+    const { task } = await rec.finish();
+    assert.deepEqual([task.llm_calls, task.input_tokens], [2, 25]);
   });
 
   it('never takes usage from a wrapper around several calls', async () => {
@@ -665,16 +753,17 @@ describe('engine: local runs', () => {
 
   it('records through an exporter-less provider whose only processor is the collector', async () => {
     armLocalCapture();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const delegate = globalDelegate() as any;
-    assert.deepEqual(delegate._registeredSpanProcessors, [collector]);
     assert.equal(TraceRoot.isInitialized(), false, 'the exporting client stays uninitialized');
+    assert.ok(!(globalDelegate() instanceof BasicTracerProvider), 'nothing global until the run');
     let recording: boolean | undefined;
+    let processors: unknown;
     const result = await evaluate({
       name: 'capture',
       local: true,
       dataset: [{ id: 'x', input: 1 }],
       task: () => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        processors = (globalDelegate() as any)._registeredSpanProcessors;
         const s = trace.getTracer('app').startSpan('llm', {
           attributes: { 'openinference.span.kind': 'LLM', 'llm.token_count.prompt': 1 },
         });
@@ -684,6 +773,7 @@ describe('engine: local runs', () => {
       },
       scorers: [() => 1],
     });
+    assert.deepEqual(processors, [collector]);
     assert.equal(recording, true, 'the local run records spans in-process');
     assert.equal(result.itemResults[0].usage?.task.llm_calls, 1);
     assert.deepEqual(fetchCalls, []);

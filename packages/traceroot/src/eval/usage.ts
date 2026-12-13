@@ -4,15 +4,21 @@
 // The engine runs the task call and each scorer call inside a usage scope (AsyncLocalStorage, so
 // concurrent cases never see each other's scope). The collector, a span processor on whichever
 // provider the run's spans reach, keys every span started inside a scope by its span id. When the
-// case completes, its ended LLM calls are summed per role, counting only leaf LLM spans: an LLM
-// span with an LLM-kind descendant wraps the provider call and would count it twice. A counted
-// call that reported no tokens, or no price, takes them from its nearest LLM ancestor when that
-// ancestor wraps this call alone, the rule TraceRoot applies to the same spans when it ingests them.
+// case completes, its ended LLM calls are summed per role.
+//
+// Each model call counts once. A model-call span (LLM) wraps a call only when that call is reached
+// without passing a TOOL or AGENT span. A span that wraps a call is not a call of its own: two
+// instrumentors on one call count once, and a step around several calls counts as those calls. A
+// call beneath a tool or an agent is another call, made while the span above it stayed open, so that
+// span is a call of its own if it reported usage or a price, and isn't counted if it reported
+// neither. A counted call that reported no tokens, or no price, takes them from its nearest LLM
+// ancestor when that ancestor wraps this call and no other. TraceRoot applies this rule to the same
+// spans when it ingests them, and the Python SDK counts the same way.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Attributes, Context } from '@opentelemetry/api';
 import type { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { OI_SPAN_KIND } from '../constants';
+import { OI_SPAN_KIND, SpanAttributes } from '../constants';
 
 export type UsageRole = 'task' | 'scorer';
 
@@ -106,14 +112,37 @@ const VERCEL_LLM_OPERATIONS = new Set([
   'ai.streamText.doStream',
   'ai.streamObject.doStream',
 ]);
+// Its tool calls, and the operations around its provider calls, which that mapping makes agents.
+const VERCEL_TOOL_AND_AGENT_OPERATIONS = new Set([
+  'ai.toolCall',
+  'ai.generateText',
+  'ai.generateObject',
+  'ai.streamText',
+  'ai.streamObject',
+]);
+
+function vercelOperation(attrs: Attributes): string | undefined {
+  const operation = attrs['operation.name'];
+  return typeof operation === 'string' ? operation.split(' ')[0] : undefined;
+}
 
 /** An LLM call: OpenInference kind LLM. AGENT / CHAIN / TOOL spans never count, even when they
  *  carry aggregate tokens. */
 function isLlmCall(attrs: Attributes): boolean {
   const kind = attrs[OI_SPAN_KIND];
   if (kind !== undefined) return kind === 'LLM';
-  const operation = attrs['operation.name'];
-  return typeof operation === 'string' && VERCEL_LLM_OPERATIONS.has(operation.split(' ')[0]);
+  const operation = vercelOperation(attrs);
+  return operation !== undefined && VERCEL_LLM_OPERATIONS.has(operation);
+}
+
+/** A tool or an agent, by the attributes, and in the order, that TraceRoot reads a span's kind from. */
+function isToolOrAgent(attrs: Attributes): boolean {
+  const kind = attrs[SpanAttributes.SPAN_TYPE] ?? attrs[OI_SPAN_KIND];
+  if (kind !== undefined) return ['TOOL', 'AGENT'].includes(String(kind).toUpperCase());
+  const genAi = attrs['gen_ai.operation.name'];
+  if (genAi !== undefined) return genAi === 'execute_tool' || genAi === 'invoke_agent';
+  const operation = vercelOperation(attrs);
+  return operation !== undefined && VERCEL_TOOL_AND_AGENT_OPERATIONS.has(operation);
 }
 
 function tokenCount(v: unknown): number | null {
@@ -269,12 +298,14 @@ const scopes = new AsyncLocalStorage<Scope>();
 export class CaseUsageRecorder {
   private closed = false;
   // Every span started inside this case's scopes, by span id, with its parent's span id when the
-  // parent started in the same role: the ancestry the leaf and wrapper rules walk, through non-LLM
-  // spans too. A task span is never a scorer call's ancestor, nor the other way round.
+  // parent started in the same role: the ancestry the counting rules walk, through non-LLM spans
+  // too. A task span is never a scorer call's ancestor, nor the other way round.
   private readonly parents = new Map<string, string | undefined>();
   private readonly roles = new Map<string, UsageRole>();
   private readonly open = new Set<string>();
   private readonly calls = new Map<string, { role: UsageRole; reading: CallReading }>();
+  // The ended tool and agent spans.
+  private readonly nestedWork = new Set<string>();
 
   /** @internal Collector hook. */
   _started(spanId: string, parentSpanId: string | undefined, role: UsageRole): boolean {
@@ -292,8 +323,9 @@ export class CaseUsageRecorder {
   /** @internal Collector hook. */
   _ended(spanId: string, role: UsageRole, attrs: Attributes): void {
     this.open.delete(spanId);
-    if (this.closed || !isLlmCall(attrs)) return;
-    this.calls.set(spanId, { role, reading: readCall(attrs) });
+    if (this.closed) return;
+    if (isLlmCall(attrs)) this.calls.set(spanId, { role, reading: readCall(attrs) });
+    else if (isToolOrAgent(attrs)) this.nestedWork.add(spanId);
   }
 
   /** Stop recording; spans that have not ended by now are not counted. Idempotent. */
@@ -312,46 +344,45 @@ export class CaseUsageRecorder {
   async finish(): Promise<CaseUsage> {
     if (!this.closed && this.open.size > 0) await new Promise((r) => setImmediate(r));
     this.close();
-    const wrappers = new Set<string>();
-    for (const id of this.calls.keys()) {
-      for (const p of this.ancestors(id)) if (this.calls.has(p)) wrappers.add(p);
-    }
-    // The counted calls beneath each span, so a call only takes figures from an ancestor whose
-    // figures are that call's alone.
+    // A span is recorded after its parent, so this order takes it before its parent. `callsUnder` is
+    // how many calls each span wraps, so a call only takes figures from an ancestor whose figures are
+    // that call's alone. `aboveACall` also has the spans whose calls are all beneath a tool or an
+    // agent.
+    const countedIds = new Set<string>();
     const callsUnder = new Map<string, number>();
-    for (const id of this.calls.keys()) {
-      if (wrappers.has(id)) continue;
-      for (const p of this.ancestors(id)) callsUnder.set(p, (callsUnder.get(p) ?? 0) + 1);
+    const aboveACall = new Set<string>();
+    for (const [id, parent] of [...this.parents].reverse()) {
+      const reading = this.calls.get(id)?.reading;
+      const wrapped = callsUnder.get(id) ?? 0;
+      const isCall =
+        reading !== undefined &&
+        wrapped === 0 &&
+        (!aboveACall.has(id) || hasUsage(reading) || price(reading) !== null);
+      if (isCall) countedIds.add(id);
+      if (parent === undefined) continue;
+      const passedUp = isCall ? 1 : this.nestedWork.has(id) ? 0 : wrapped;
+      callsUnder.set(parent, (callsUnder.get(parent) ?? 0) + passedUp);
+      if (isCall || aboveACall.has(id)) aboveACall.add(parent);
     }
     const usage: CaseUsage = { task: emptyBucket(), scorers: emptyBucket() };
     for (const [id, call] of this.calls) {
-      if (wrappers.has(id)) continue;
+      if (!countedIds.has(id)) continue;
       const reading = counted(call.reading, this.soleWrapper(id, callsUnder));
       addCall(call.role === 'task' ? usage.task : usage.scorers, reading);
     }
     return usage;
   }
 
-  /** `id`'s ancestors within its role, nearest first. */
-  private ancestors(id: string): string[] {
-    const seen: string[] = [];
-    for (
-      let p = this.parents.get(id);
-      p !== undefined && !seen.includes(p);
-      p = this.parents.get(p)
-    )
-      seen.push(p);
-    return seen;
-  }
-
   /** The reading of counted call `id`'s nearest LLM ancestor when that ancestor wraps this call
-   *  alone, else null. The walk stops at the first ancestor above another counted call too, and
-   *  the nearest LLM ancestor decides: nothing above it is this call's alone. */
+   *  alone, else null. The walk stops at the first ancestor above another counted call too, and at
+   *  a tool or an agent. The nearest LLM ancestor decides: nothing above it is this call's alone. */
   private soleWrapper(id: string, callsUnder: Map<string, number>): CallReading | null {
-    for (const p of this.ancestors(id)) {
-      if (callsUnder.get(p) !== 1) return null;
-      const call = this.calls.get(p);
+    let ancestor = this.parents.get(id);
+    while (ancestor !== undefined && callsUnder.get(ancestor) === 1) {
+      const call = this.calls.get(ancestor);
       if (call !== undefined) return call.reading;
+      if (this.nestedWork.has(ancestor)) return null;
+      ancestor = this.parents.get(ancestor);
     }
     return null;
   }
