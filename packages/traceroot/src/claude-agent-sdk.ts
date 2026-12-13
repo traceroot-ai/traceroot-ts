@@ -103,7 +103,6 @@ type QueryState = {
   activeLLMSpansByParent: Map<string, ActiveLLMSpanState>;
   agentIdToToolUseId: Map<string, string>;
   ctx: Context;
-  lastCallEndTime: Date;
   params: ClaudeAgentSDKQueryParams;
   // One per agent: the messages of parallel agents interleave.
   pendingCallsByParent: Map<string, PendingCall>;
@@ -619,16 +618,13 @@ function flushPendingCall(state: QueryState, parentKey: string, now: Date): void
   if (!call) return;
   state.pendingCallsByParent.delete(parentKey);
   emitLLMSpan(state, call, call.endTime ?? now);
-  state.lastCallEndTime = now;
 }
 
 // A message of another agent, or a result, doesn't show that these calls are over. Their spans stay
 // open until the agent's next call or its end, and then get the end time noted here.
 function notePendingCallsEnd(state: QueryState, now: Date, exceptParentKey?: string): void {
   for (const [parentKey, call] of state.pendingCallsByParent) {
-    if (parentKey === exceptParentKey || call.endTime) continue;
-    call.endTime = now;
-    state.lastCallEndTime = now;
+    if (parentKey !== exceptParentKey) call.endTime ??= now;
   }
 }
 
@@ -667,6 +663,20 @@ function adjustPendingAssistantUsageFromResult(
   }
 }
 
+function finishedToolUseIds(message: ClaudeAgentSDKMessage): string[] {
+  if (message.type === 'system' && message.subtype === 'task_notification') {
+    return typeof message.tool_use_id === 'string' ? [message.tool_use_id] : [];
+  }
+  // Older Agent SDK versions send no notification, only the tool's result. That also comes when a
+  // subagent starts in the background or moves there, and then its calls go on.
+  const content = message.type === 'user' ? message.message?.content : undefined;
+  const output = message.tool_use_result as { isAsync?: boolean } | null | undefined;
+  if (!Array.isArray(content) || output?.isAsync) return [];
+  return content
+    .filter((block) => block?.type === 'tool_result' && typeof block.tool_use_id === 'string')
+    .map((block) => block.tool_use_id);
+}
+
 function processMessage(
   state: QueryState,
   message: ClaudeAgentSDKMessage,
@@ -683,12 +693,9 @@ function processMessage(
     return;
   }
 
-  if (message.type === 'system' && message.subtype === 'task_notification') {
-    // The SubagentStop hook can run before the app has read the subagent's last messages.
-    if (typeof message.tool_use_id === 'string') {
-      flushPendingCall(state, message.tool_use_id, new Date());
-    }
-    return;
+  // Not in the SubagentStop hook: it can run before the app has read the subagent's last messages.
+  for (const toolUseId of finishedToolUseIds(message)) {
+    flushPendingCall(state, toolUseId, new Date());
   }
 
   if (message.type === 'assistant') {
@@ -702,7 +709,7 @@ function processMessage(
       call = undefined;
     }
     if (!call) {
-      call = { messages: [], startTime: messageId ? now : state.lastCallEndTime };
+      call = { messages: [], startTime: now };
       state.pendingCallsByParent.set(parentKey, call);
     }
     call.endTime = undefined;
@@ -794,7 +801,6 @@ function wrapQuery(
           activeLLMSpansByParent: new Map(),
           agentIdToToolUseId: new Map(),
           ctx: trace.setSpan(parentCtx, querySpan),
-          lastCallEndTime: new Date(),
           params,
           pendingCallsByParent: new Map(),
           querySpan,
