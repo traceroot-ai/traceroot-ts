@@ -13,7 +13,7 @@ import {
   OpenInferenceBatchSpanProcessor,
   OpenInferenceSimpleSpanProcessor,
 } from '@arizeai/openinference-vercel';
-import { InitializeOptions, Redact } from './types';
+import { FlushOptions, InitializeOptions, Redact, ShutdownOptions } from './types';
 import {
   RedactingSpanExporter,
   SDK_NAME,
@@ -119,6 +119,121 @@ export function shouldDropUnattributed(
     (h) => h.toLowerCase() === 'x-project-id',
   );
   return !hasCallerProjectHeader;
+}
+
+// Response bodies in export errors are diagnostics, not spans; bound them so a
+// hostile or broken ingest route cannot flood logs with an unbounded body.
+const MAX_EXPORT_ERROR_DETAIL_CHARS = 500;
+
+function numericStatus(failure: unknown): number | undefined {
+  if (failure === null || typeof failure !== 'object') return undefined;
+  const record = failure as { code?: unknown; statusCode?: unknown; status?: unknown };
+  for (const value of [record.code, record.statusCode, record.status]) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return undefined;
+}
+
+function truncateDetail(text: string): string {
+  return text.length > MAX_EXPORT_ERROR_DETAIL_CHARS
+    ? `${text.slice(0, MAX_EXPORT_ERROR_DETAIL_CHARS)}…`
+    : text;
+}
+
+/**
+ * Render one raw export failure as a one-line diagnostic. The upstream OTel
+ * batch processor rejects with an *array* of exporter errors, and those errors
+ * carry `code`/`data` as enumerable fields but `message` as a non-enumerable
+ * one — so `JSON.stringify` of the rejection shows no message at all (and
+ * throwing the array itself leaves callers with no `message`/`stack`). This
+ * extracts the status, message and response body into readable text, e.g.
+ * `401 Unauthorized: {"detail":"Invalid API key"}`.
+ */
+function formatExportFailure(failure: unknown): string {
+  if (typeof failure === 'string') return truncateDetail(failure);
+  if (failure !== null && typeof failure === 'object') {
+    const record = failure as {
+      name?: unknown;
+      message?: unknown;
+      data?: unknown;
+    };
+    const status = numericStatus(failure);
+    const message =
+      typeof record.message === 'string' && record.message ? record.message : undefined;
+    const detail =
+      typeof record.data === 'string' && record.data
+        ? truncateDetail(record.data)
+        : record.data !== undefined
+          ? truncateDetail(String(record.data))
+          : undefined;
+    if (status !== undefined || detail !== undefined) {
+      const prefix = [status, message].filter((part) => part !== undefined).join(' ');
+      return detail ? (prefix ? `${prefix}: ${detail}` : detail) : prefix;
+    }
+    if (message) return message;
+    if (typeof record.name === 'string' && record.name) return record.name;
+  }
+  if (failure instanceof Error) return failure.message || failure.name;
+  if (failure === undefined) return 'unknown error';
+  try {
+    const json = JSON.stringify(failure);
+    return truncateDetail(json ?? String(failure));
+  } catch {
+    return String(failure);
+  }
+}
+
+function flattenExportErrors(failure: unknown): unknown[] {
+  if (Array.isArray(failure)) return failure.flatMap(flattenExportErrors);
+  if (failure instanceof TraceRootExportError) return [...failure.errors];
+  return [failure];
+}
+
+/**
+ * The rejection `TraceRoot.flush()` / `TraceRoot.shutdown()` raise when exporting
+ * spans to traceroot fails (wrong API key, ingest outage, oversized batch, ...).
+ * A real `Error` — with a `message` naming the status and detail, the HTTP
+ * status in {@link statusCode}, and every raw upstream failure preserved in
+ * {@link errors} (also exposed as `cause`) — instead of the raw array the OTel
+ * batch processor rejects with.
+ */
+export class TraceRootExportError extends Error {
+  /** Every raw upstream export failure, flattened (usually exactly one). */
+  readonly errors: readonly unknown[];
+  /** HTTP status from the first failure that carries one (e.g. 401, 413), if any. */
+  readonly statusCode: number | undefined;
+
+  constructor(errors: readonly unknown[]) {
+    const flat = errors.flatMap(flattenExportErrors);
+    const details = flat.map(formatExportFailure);
+    super(
+      details.length === 1
+        ? `TraceRoot export failed: ${details[0]}`
+        : details.length > 1
+          ? `TraceRoot export failed (${details.length} errors): ${details.join('; ')}`
+          : 'TraceRoot export failed',
+      { cause: flat.length === 1 ? flat[0] : flat },
+    );
+    this.name = 'TraceRootExportError';
+    this.errors = flat;
+    this.statusCode = flat.map(numericStatus).find((status) => status !== undefined);
+  }
+}
+
+/**
+ * Apply the flush/shutdown failure contract to whatever the exporter raised:
+ * default (`onError: 'throw'`) preserves the long-standing rejection — now as a
+ * {@link TraceRootExportError}; `onError: 'log'` logs it and resolves, for
+ * request paths where tracing must never fail the caller's own work.
+ */
+function settleExportFailures(failures: unknown[], options: FlushOptions): void {
+  if (failures.length === 0) return;
+  const error = new TraceRootExportError(failures);
+  if (options.onError === 'log') {
+    console.error(`[traceroot] ${error.message}`);
+    return;
+  }
+  throw error;
 }
 
 export class TraceRoot {
@@ -382,22 +497,44 @@ export class TraceRoot {
 
   /**
    * Flush buffered spans to the exporter. In batched mode (the default) this rejects
-   * if an in-flight export failed (e.g. the ingest route returned an error status) —
-   * callers whose work must never fail on a bad emit should catch the rejection
-   * themselves. With `disableBatch` the simple processor routes export failures to
-   * the OTel global error handler instead, and flush() resolves.
+   * if an in-flight export failed (e.g. the ingest route returned an error status),
+   * with a {@link TraceRootExportError} naming the status and detail — callers whose
+   * work must never fail on a bad emit (a serverless handler returning its result)
+   * should pass `{ onError: 'log' }` or catch the rejection themselves. With
+   * `disableBatch` the simple processor routes export failures to the OTel global
+   * error handler instead, and flush() resolves.
    */
-  static async flush(): Promise<void> {
+  static async flush(options: FlushOptions = {}): Promise<void> {
+    const failures: unknown[] = [];
     try {
       await _provider?.forceFlush();
-    } finally {
-      await _redactingExporter?.forceFlush();
+    } catch (err) {
+      failures.push(err);
     }
+    // Always give the redacting exporter its turn, even when the provider flush
+    // failed above (the previous `finally` semantics) — and collect its failure
+    // alongside instead of letting it replace the first one.
+    try {
+      await _redactingExporter?.forceFlush();
+    } catch (err) {
+      failures.push(err);
+    }
+    settleExportFailures(failures, options);
   }
 
-  static async shutdown(): Promise<void> {
+  /**
+   * Flush and shut the provider down. Same failure contract as {@link flush}:
+   * by default a failed final export rejects with a {@link TraceRootExportError}
+   * (after the SDK state below has been reset, so a failed shutdown never leaves
+   * a half-initialized SDK behind); pass `{ onError: 'log' }` in a `finally`
+   * block whose original error or result must not be masked by a tracing failure.
+   */
+  static async shutdown(options: ShutdownOptions = {}): Promise<void> {
+    const failures: unknown[] = [];
     try {
       await _provider?.shutdown();
+    } catch (err) {
+      failures.push(err);
     } finally {
       // Reset even when shutdown() rejects (e.g. a flush failure) — otherwise
       // the SDK is left claiming to be initialized with internal mode still on.
@@ -415,6 +552,7 @@ export class TraceRoot {
       context.disable();
       propagation.disable();
     }
+    settleExportFailures(failures, options);
   }
 
   /** @internal Drop resolved credentials so no reporting transport can be built. The

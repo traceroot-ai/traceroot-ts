@@ -202,6 +202,24 @@ export interface InitializeOptions {
   };
 }
 
+/**
+ * How {@link TraceRoot.flush} / {@link TraceRoot.shutdown} handle a failed span export.
+ *
+ * - `'throw'` (default): reject with a `TraceRootExportError`. This is the long-standing
+ *   contract — callers that must know whether a trace actually uploaded (tests, CLIs, the
+ *   agent's self-tracing) rely on it. Catch it yourself if your app work must not fail.
+ * - `'log'`: log the failure (`[traceroot] TraceRoot export failed: ...`) and resolve.
+ *   Use this on a request path — e.g. a serverless handler that awaits `flush()` before
+ *   returning — where a mistyped API key or an ingest outage must not fail the request
+ *   whose work already succeeded.
+ */
+export interface FlushOptions {
+  onError?: 'throw' | 'log';
+}
+
+/** Options for {@link TraceRoot.shutdown}; same failure contract as {@link FlushOptions}. */
+export type ShutdownOptions = FlushOptions;
+
 /** LLM token usage. Known fields map to OpenInference token-count keys;
  *  extra keys are preserved in the traceroot.llm.usage blob. */
 export interface TokenUsage {
