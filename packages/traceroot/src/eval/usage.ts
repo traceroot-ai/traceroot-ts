@@ -190,13 +190,19 @@ const genAiOperation = (attrs: Attributes): string =>
 const vercelOperation = (attrs: Attributes): string =>
   String(attrs['operation.name'] ?? attrs['ai.operationId']).split(' ')[0];
 
+// An operation can carry any name, also one that every object has, such as "toString".
+const kindOf = (kinds: Record<string, SpanKind>, name: string): SpanKind | undefined =>
+  Object.hasOwn(kinds, name) ? kinds[name] : undefined;
+
 /** The span's kind, read from the attributes TraceRoot reads it from, in the same order. */
 function spanKind(attrs: Attributes): SpanKind {
   const kind =
-    TYPE_KINDS[upper(attrs, SpanAttributes.SPAN_TYPE)] ??
-    OPENINFERENCE_KINDS[upper(attrs, OI_SPAN_KIND)] ??
-    VERCEL_KINDS[vercelOperation(attrs)] ??
-    GEN_AI_KINDS[genAiOperation(attrs)];
+    kindOf(TYPE_KINDS, upper(attrs, SpanAttributes.SPAN_TYPE)) ??
+    kindOf(OPENINFERENCE_KINDS, upper(attrs, OI_SPAN_KIND)) ??
+    // An MCP tool call, on either side of the connection.
+    (upper(attrs, 'mcp.method.name') === 'TOOLS/CALL' ? 'TOOL' : undefined) ??
+    kindOf(VERCEL_KINDS, vercelOperation(attrs)) ??
+    kindOf(GEN_AI_KINDS, genAiOperation(attrs));
   if (kind !== undefined) return kind;
   if (MODEL_KEYS.some((key) => attrs[key])) return 'LLM';
   return TOOL_KEYS.some((key) => attrs[key] !== undefined) ? 'TOOL' : 'SPAN';

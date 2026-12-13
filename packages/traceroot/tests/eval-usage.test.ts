@@ -390,6 +390,10 @@ describe('what counts as an LLM call', () => {
     [{ 'operation.name': 'ai.embedMany', 'gen_ai.request.model': 'm' }, 0],
     [{ 'gen_ai.operation.name': 'invoke_agent', 'gen_ai.request.model': 'm' }, 0],
     [{ 'gen_ai.operation.name': 'retrieval' }, 0],
+    [{ 'mcp.method.name': 'tools/call', 'gen_ai.request.model': 'm' }, 0],
+    // Names every JavaScript object has, which aren't operations.
+    [{ 'operation.name': 'toString', 'gen_ai.request.model': 'm' }, 1],
+    [{ 'gen_ai.operation.name': 'constructor', 'gen_ai.request.model': 'm' }, 1],
   ] as Array<[Attributes, number]>) {
     it(`counts ${JSON.stringify(attrs)} as ${calls}, as TraceRoot stores it`, async () => {
       const rec = new CaseUsageRecorder();
