@@ -121,6 +121,30 @@ export function shouldDropUnattributed(
   return !hasCallerProjectHeader;
 }
 
+// The longest delay setTimeout honors; a longer one fires after 1 ms instead.
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * Read a batch-processor setting from env. The processor takes whatever number it is given:
+ * TRACEROOT_FLUSH_AT=0 makes flush() loop until the process runs out of memory, and "abc", -1 or
+ * 0.5 means no span is ever exported. A delay that is not a number, or does not fit a timer, fires
+ * after 1 ms: as TRACEROOT_TIMEOUT every flush() then times out, as TRACEROOT_FLUSH_INTERVAL
+ * batching is off. A value `valid` rejects falls back to the default, with a warning.
+ */
+function batchEnv(
+  name: string,
+  fallback: number,
+  valid: (value: number) => boolean,
+  expected: string,
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (valid(value)) return value;
+  console.warn(`[traceroot] ${name}=${JSON.stringify(raw)} is not ${expected}; using ${fallback}.`);
+  return fallback;
+}
+
 export class TraceRoot {
   private constructor() {}
 
@@ -292,11 +316,24 @@ export class TraceRoot {
     }
 
     // Flush/batch tuning — env vars take precedence over SDK defaults.
-    const flushIntervalSec = Number(
-      process.env['TRACEROOT_FLUSH_INTERVAL'] || DEFAULT_FLUSH_INTERVAL_SEC,
+    const flushIntervalSec = batchEnv(
+      'TRACEROOT_FLUSH_INTERVAL',
+      DEFAULT_FLUSH_INTERVAL_SEC,
+      (sec) => sec >= 0 && sec * 1000 <= MAX_TIMER_MS,
+      'a number of seconds from 0 to 2147483',
     );
-    const flushAt = Number(process.env['TRACEROOT_FLUSH_AT'] || DEFAULT_FLUSH_AT);
-    const timeoutSec = Number(process.env['TRACEROOT_TIMEOUT'] || DEFAULT_TIMEOUT_SEC);
+    const flushAt = batchEnv(
+      'TRACEROOT_FLUSH_AT',
+      DEFAULT_FLUSH_AT,
+      (count) => Number.isInteger(count) && count >= 1,
+      'a whole number of at least 1',
+    );
+    const timeoutSec = batchEnv(
+      'TRACEROOT_TIMEOUT',
+      DEFAULT_TIMEOUT_SEC,
+      (sec) => sec * 1000 >= 1 && sec * 1000 <= MAX_TIMER_MS,
+      'a number of seconds from 0.001 to 2147483',
+    );
 
     // ── Vercel AI SDK: wrap the exporter in OpenInference span processors ──────
     // These processors enrich spans emitted by Vercel AI SDK's experimental_telemetry
