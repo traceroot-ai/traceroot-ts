@@ -69,12 +69,29 @@ class TracerootSpan implements Span {
     return startSpan({ ...options, parent: this }, this.tracer);
   }
   setError(err: unknown): this {
-    this.otelSpan.recordException(err instanceof Error ? err : new Error(String(err)));
-    this.otelSpan.setStatus({
-      code: SpanStatusCode.ERROR,
-      message: err instanceof Error ? err.message : String(err),
-    });
+    const exception = toException(err);
+    this.otelSpan.recordException(exception);
+    this.otelSpan.setStatus({ code: SpanStatusCode.ERROR, message: exception.message });
     return this;
+  }
+}
+
+/**
+ * A thrown value of any type as an Error for recordException(), never throwing: that would
+ * replace the app's own error. Anything but an Error of this realm is copied into a new Error
+ * (its message, name and stack, if strings), since OTel reads `code` and stringifies values it
+ * cannot use, and either can throw. A Proxy's traps and String() on a null-prototype object throw.
+ */
+export function toException(err: unknown): Error {
+  try {
+    if (err instanceof Error) return err;
+    const e = err as { message?: unknown; name?: unknown; stack?: unknown } | null | undefined;
+    const exception = new Error(typeof e?.message === 'string' ? e.message : String(err));
+    if (typeof e?.name === 'string') exception.name = e.name;
+    if (typeof e?.stack === 'string') exception.stack = e.stack;
+    return exception;
+  } catch {
+    return new Error('[unreadable thrown value]');
   }
 }
 

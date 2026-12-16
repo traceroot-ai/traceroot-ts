@@ -129,6 +129,97 @@ describe('observe()', () => {
     assert.ok(spans[0].endTime[0] > 0); // endTime is set
   });
 
+  // Thrown values that throw when read or stringified. Recording them must not replace them.
+  const unreadableThrows: [string, () => unknown][] = [
+    ['a null-prototype object', () => Object.create(null)],
+    [
+      'a Proxy whose get trap throws',
+      () =>
+        new Proxy(
+          {},
+          {
+            get() {
+              throw new Error('trap');
+            },
+          },
+        ),
+    ],
+    [
+      'a revoked Proxy',
+      () => {
+        const { proxy, revoke } = Proxy.revocable({}, {});
+        revoke();
+        return proxy;
+      },
+    ],
+    [
+      'an object whose code has no toString',
+      () => ({ code: Object.create(null), message: 'quota' }),
+    ],
+  ];
+  for (const [label, make] of unreadableThrows) {
+    it(`re-throws ${label} unchanged`, async () => {
+      const thrown = make();
+      let caught: unknown;
+      try {
+        await observe({ name: 'x' }, async () => {
+          throw thrown;
+        });
+      } catch (err) {
+        caught = err; // not assert.rejects: it reads properties off the rejection, which a Proxy traps
+      }
+      assert.ok(caught === thrown);
+      const [span] = exporter.getFinishedSpans();
+      assert.equal(span.status.code, SpanStatusCode.ERROR);
+    });
+  }
+
+  it('records a thrown Error with a non-string message as itself', async () => {
+    const thrown = new TypeError();
+    (thrown as { message: unknown }).message = 42;
+    await assert.rejects(
+      () =>
+        observe({ name: 'x' }, async () => {
+          throw thrown;
+        }),
+      (err) => err === thrown,
+    );
+    const [span] = exporter.getFinishedSpans();
+    const event = span.events.find((e) => e.name === 'exception');
+    assert.equal(event?.attributes?.['exception.type'], 'TypeError');
+    assert.equal(event?.attributes?.['exception.message'], 42);
+    assert.equal(event?.attributes?.['exception.stacktrace'], thrown.stack);
+  });
+
+  it('async generator — re-throws a thrown value that String() cannot convert, unchanged', async () => {
+    const thrown = Object.create(null);
+    async function* stream() {
+      yield 'item';
+      throw thrown;
+    }
+    await assert.rejects(
+      async () => {
+        for await (const _item of observe({ name: 'gen' }, stream)) {
+          // consume
+        }
+      },
+      (err) => err === thrown,
+    );
+    const [span] = exporter.getFinishedSpans();
+    assert.equal(span.status.code, SpanStatusCode.ERROR);
+  });
+
+  it("records the message of a thrown object that isn't an Error", async () => {
+    await assert.rejects(() =>
+      observe({ name: 'x' }, async () => {
+        throw { code: 'E_QUOTA', message: 'quota exceeded' };
+      }),
+    );
+    const [span] = exporter.getFinishedSpans();
+    const event = span.events.find((e) => e.name === 'exception');
+    assert.equal(event?.attributes?.['exception.message'], 'quota exceeded');
+  });
+
   it('creates parent-child spans for nested observe() calls', async () => {
     await observe({ name: 'parent' }, async () => {
       await observe({ name: 'child' }, async () => null);
