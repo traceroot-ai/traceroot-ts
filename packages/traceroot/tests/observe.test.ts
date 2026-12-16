@@ -130,8 +130,9 @@ describe('observe()', () => {
   });
 
   // Thrown values that throw when read or stringified. Recording them must not replace them.
-  const unreadableThrows: [string, () => unknown][] = [
-    ['a null-prototype object', () => Object.create(null)],
+  const unreadable = '[unreadable thrown value]';
+  const unreadableThrows: [string, () => unknown, string][] = [
+    ['a null-prototype object', () => Object.create(null), unreadable],
     [
       'a Proxy whose get trap throws',
       () =>
@@ -143,6 +144,17 @@ describe('observe()', () => {
             },
           },
         ),
+      unreadable,
+    ],
+    [
+      'an Error in a Proxy whose get trap throws',
+      () =>
+        new Proxy(new Error('x'), {
+          get() {
+            throw new Error('trap');
+          },
+        }),
+      unreadable,
     ],
     [
       'a revoked Proxy',
@@ -151,13 +163,20 @@ describe('observe()', () => {
         revoke();
         return proxy;
       },
+      unreadable,
     ],
     [
       'an object whose code has no toString',
       () => ({ code: Object.create(null), message: 'quota' }),
+      'quota',
+    ],
+    [
+      'an Error whose code has no toString',
+      () => Object.assign(new Error('quota'), { code: Object.create(null) }),
+      unreadable,
     ],
   ];
-  for (const [label, make] of unreadableThrows) {
+  for (const [label, make, message] of unreadableThrows) {
     it(`re-throws ${label} unchanged`, async () => {
       const thrown = make();
       let caught: unknown;
@@ -171,6 +190,8 @@ describe('observe()', () => {
       assert.ok(caught === thrown);
       const [span] = exporter.getFinishedSpans();
       assert.equal(span.status.code, SpanStatusCode.ERROR);
+      const event = span.events.find((e) => e.name === 'exception');
+      assert.equal(event?.attributes?.['exception.message'], message);
     });
   }
 
@@ -210,10 +231,13 @@ describe('observe()', () => {
   });
 
   it("records the message of a thrown object that isn't an Error", async () => {
-    await assert.rejects(() =>
-      observe({ name: 'x' }, async () => {
-        throw { code: 'E_QUOTA', message: 'quota exceeded' };
-      }),
+    const thrown = { code: 'E_QUOTA', message: 'quota exceeded' };
+    await assert.rejects(
+      () =>
+        observe({ name: 'x' }, async () => {
+          throw thrown;
+        }),
+      (err) => err === thrown,
     );
     const [span] = exporter.getFinishedSpans();
     const event = span.events.find((e) => e.name === 'exception');

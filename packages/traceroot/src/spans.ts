@@ -83,7 +83,13 @@ class TracerootSpan implements Span {
  */
 export function toException(err: unknown): Error {
   try {
-    if (err instanceof Error) return err;
+    if (err instanceof Error) {
+      // A Proxy passes instanceof too, so read what recordException() reads: a trap, or a
+      // `code` without toString(), throws here into the catch rather than into the app.
+      const { code } = err as { code?: { toString(): string } };
+      void [code && code.toString(), err.name, err.message, err.stack];
+      return err;
+    }
     const e = err as { message?: unknown; name?: unknown; stack?: unknown } | null | undefined;
     const exception = new Error(typeof e?.message === 'string' ? e.message : String(err));
     if (typeof e?.name === 'string') exception.name = e.name;
