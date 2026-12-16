@@ -537,12 +537,14 @@ describe('OTel span metadata correctness', () => {
     for (const s of [gen, step, inference, chunk]) await start(exporter, s);
     for (const s of [chunk, inference, step, gen]) await end(exporter, s);
 
-    const llm = capture.spans.filter((s) => s.attributes['openinference.span.kind'] === 'LLM');
     assert.deepEqual(
-      llm.map((s) => s.name),
-      ['gen'],
+      Object.fromEntries(
+        capture.spans.map((s) => [s.name, s.attributes['openinference.span.kind']]),
+      ),
+      { chunk: 'CHAIN', inference: 'CHAIN', step: 'CHAIN', gen: 'LLM' },
     );
-    assert.equal(llm[0].attributes['gen_ai.usage.input_tokens'], 10);
+    const generation = capture.spans.find((s) => s.name === 'gen');
+    assert.equal(generation?.attributes['gen_ai.usage.input_tokens'], 10);
     // Only the generation is priced: the other model spans carry no usage, so nothing is counted twice.
     for (const s of capture.spans.filter((s) => s.name !== 'gen')) {
       assert.equal(s.attributes['gen_ai.usage.input_tokens'], undefined, s.name);
