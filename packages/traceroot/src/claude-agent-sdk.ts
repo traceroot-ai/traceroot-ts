@@ -255,8 +255,9 @@ function getMessageModel(
 }
 
 // The model that answers can be named differently from the one that was asked for: with a provider
-// prefix, a date or a version on one side only.
+// prefix, a date or a version on one side only. A gateway's own names stay whole.
 function baseModelName(model: string): string {
+  if (!model.includes('claude-')) return model;
   return model
     .replace(/^.*?(?=claude-)/, '')
     .replace(/-v\d+(:\d+)?$/, '')

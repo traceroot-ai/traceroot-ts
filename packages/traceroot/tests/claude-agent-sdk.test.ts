@@ -1324,6 +1324,18 @@ describe('Claude Agent SDK instrumentation', () => {
         });
       }
 
+      it("keeps a gateway's own model names apart", async () => {
+        const spans = await replay([
+          on('my-model-v1', call('msg_1', [1, 1000, 100])),
+          resultWith([1, 1000, 100, 10], {
+            'my-model-v1': [1, 1000, 100, 10],
+            'my-model-v2': [2, 2000, 200, 20],
+          }),
+        ]);
+
+        assert.deepEqual(unattributed(spans), [[NAME, 'my-model-v2', 2202, 2000, 200, 20]]);
+      });
+
       it('adds up the entries of one model', async () => {
         const spans = await replay([
           on(OPUS, call('msg_1', [1, 1000, 100])),
