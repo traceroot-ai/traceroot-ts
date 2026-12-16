@@ -29,6 +29,7 @@ type ClaudeAgentSDKMessage = {
   // Sent by newer Agent SDK versions, but not in their types.
   model_usage_since_last_result?: ClaudeModelUsage;
   num_turns?: number;
+  permission_denials?: ({ tool_use_id?: string } | null)[];
   session_id?: string;
   total_cost_usd?: number;
   [key: string]: unknown;
@@ -85,6 +86,8 @@ type ClaudeAgentSDKModule = {
 
 type ToolState = {
   ctx: Context;
+  // The error sent for a call that no hook has ended.
+  denial?: { reason?: string; time: Date };
   hasSubagent: boolean;
   name: string;
   span: OTelSpan;
@@ -785,6 +788,33 @@ function emitUnattributedUsage(state: QueryState, now: Date): void {
   }
 }
 
+function endDeniedTool(state: QueryState, toolUseId: string | undefined): void {
+  const tool = state.tools.get(toolUseId ?? '');
+  if (!tool?.denial) return;
+  const { reason, time } = tool.denial;
+  setJsonAttribute(tool.span, OI_OUTPUT_VALUE, reason);
+  tool.span.setStatus({ code: SpanStatusCode.ERROR, message: reason });
+  tool.span.recordException(new Error(reason ?? 'Tool call denied'), time);
+  tool.span.end(time);
+  state.tools.delete(tool.toolUseId);
+  cleanupToolUseMappings(state, tool.toolUseId, tool.toolUseId);
+}
+
+// No hook runs after a denied call, only its error in the messages shows that it is over. Other
+// results don't end a call: some come before their hook, and some while the call goes on.
+function endDeniedTools(state: QueryState, message: ClaudeAgentSDKMessage): void {
+  const content = message.type === 'user' ? message.message?.content : undefined;
+  for (const block of Array.isArray(content) ? content : []) {
+    const tool = state.tools.get(block?.tool_use_id);
+    if (!tool || !block.is_error) continue;
+    tool.denial = { reason: tryStringify(block.content), time: new Date() };
+    // Running calls that an interrupt stops get this too. The result says which ones were denied.
+    if (message.tool_use_result !== 'User rejected tool use') endDeniedTool(state, tool.toolUseId);
+  }
+  if (message.type !== 'result' || !Array.isArray(message.permission_denials)) return;
+  for (const denial of message.permission_denials) endDeniedTool(state, denial?.tool_use_id);
+}
+
 function finishedToolUseIds(message: ClaudeAgentSDKMessage): string[] {
   if (message.type === 'system' && message.subtype === 'task_notification') {
     return typeof message.tool_use_id === 'string' ? [message.tool_use_id] : [];
@@ -805,6 +835,7 @@ function processMessage(
   params: ClaudeAgentSDKQueryParams,
 ): void {
   trackToolUseContext(state, message);
+  endDeniedTools(state, message);
 
   if (message.type === 'system' && message.subtype === 'init') {
     const model = typeof message.model === 'string' ? message.model : params.options?.model;
