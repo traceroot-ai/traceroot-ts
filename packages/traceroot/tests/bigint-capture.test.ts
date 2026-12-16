@@ -4,6 +4,7 @@
 // rest of the value is kept.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { ROOT_CONTEXT, trace } from '@opentelemetry/api';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
@@ -81,6 +82,10 @@ describe('a captured value holding a BigInt', () => {
 
   it('a boxed BigInt is recorded too', () => {
     assert.equal(trySerialize({ id: Object(5n) }), '{"id":"5"}');
+  });
+
+  it('a boxed BigInt from another realm is recorded too', () => {
+    assert.equal(trySerialize({ id: runInNewContext('Object(5n)') }), '{"id":"5"}');
   });
 
   it('a value that fails for another reason is not walked a second time', () => {

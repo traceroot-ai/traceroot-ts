@@ -39,7 +39,21 @@ export const SPAN_KIND_MAP: Record<SpanType, string> = {
 
 /** JSON.stringify replacer: a BigInt, or a boxed one, becomes its decimal string instead of throwing. */
 export function bigIntAsString(_key: string, value: unknown): unknown {
-  return typeof value === 'bigint' || value instanceof BigInt ? value.toString() : value;
+  if (typeof value === 'bigint') return value.toString();
+  // A boxed BigInt from any realm (vm, iframe): valueOf reads its internal slot, and throws for an
+  // object that only fakes the tag.
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    Object.prototype.toString.call(value) === '[object BigInt]'
+  ) {
+    try {
+      return BigInt.prototype.valueOf.call(value).toString();
+    } catch {
+      return value;
+    }
+  }
+  return value;
 }
 
 export function trySerialize(value: unknown): string | undefined {
