@@ -1268,7 +1268,7 @@ describe('Claude Agent SDK instrumentation', () => {
         assert.equal(extra.parentSpanId, query.spanContext().spanId);
         assert.equal(extra.attributes['openinference.span.kind'], 'LLM');
         assert.equal(extra.attributes['input.value'], undefined);
-        assert.equal(extra.attributes['output.value'], undefined);
+        assert.match(String(extra.attributes['output.value']), /^Usage the Agent SDK reported/);
         assert.equal(spanDurationMs(extra), 0);
         assert.equal(spans.at(-1), query);
       });

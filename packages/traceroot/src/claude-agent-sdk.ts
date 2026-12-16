@@ -146,6 +146,8 @@ const ROOT_LLM_PARENT_KEY = '__root__';
 const LLM_SPAN_NAME = 'anthropic.messages.create';
 const QUERY_SPAN_NAME = 'ClaudeAgent.query';
 const UNATTRIBUTED_USAGE_SPAN_NAME = 'ClaudeAgent.unattributed_usage';
+const UNATTRIBUTED_USAGE_OUTPUT =
+  "Usage the Agent SDK reported for the whole query, but not for any single model call. This isn't a model response.";
 
 const OI_SPAN_KIND_VALUE = {
   AGENT: 'AGENT',
@@ -768,6 +770,8 @@ function emitUnattributedUsage(state: QueryState, now: Date): void {
         attributes: {
           [OI_SPAN_KIND]: OI_SPAN_KIND_VALUE.LLM,
           [CLAUDE_AGENT_ATTRIBUTES.UNATTRIBUTED_USAGE]: true,
+          // Shown in the trace view, where the span would look like an empty model call.
+          [OI_OUTPUT_VALUE]: UNATTRIBUTED_USAGE_OUTPUT,
         },
         startTime: now,
       },
