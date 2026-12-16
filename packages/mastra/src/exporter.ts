@@ -587,15 +587,16 @@ function buildStatusAndEvents(
     return { status: { code: SpanStatusCode.OK }, events: [] };
   }
 
+  // `name` and `stack` are missing from errorInfo in early Mastra 1.x releases.
+  const { message, name, stack = span.errorInfo.details?.stack } = span.errorInfo;
+
   const events: TimedEvent[] = [
     {
       name: 'exception',
       attributes: {
-        'exception.message': span.errorInfo.message,
-        'exception.type': 'Error',
-        ...(span.errorInfo.details?.stack
-          ? { 'exception.stacktrace': span.errorInfo.details.stack as string }
-          : {}),
+        'exception.message': message,
+        'exception.type': name || 'Error',
+        ...(stack ? { 'exception.stacktrace': stack as string } : {}),
       },
       time: defaultTime,
       droppedAttributesCount: 0,
@@ -603,7 +604,7 @@ function buildStatusAndEvents(
   ];
 
   return {
-    status: { code: SpanStatusCode.ERROR, message: span.errorInfo.message },
+    status: { code: SpanStatusCode.ERROR, message },
     events,
   };
 }
