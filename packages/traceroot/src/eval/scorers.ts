@@ -587,8 +587,7 @@ export function llmJudge(opts: LlmJudgeOptions, builder?: JudgeBuilder): Scorer 
     // and self-instrument a default-dispatch call the integration also traces (nested LLM spans).
     // ...unless a local run has suppressed global auto-init: initializing here would defeat
     // local: true by bringing up the exporting provider for the judge's own model call.
-    if (opts.complete === undefined && !TraceRoot.isInitialized() && !_isGlobalAutoInitSuppressed())
-      TraceRoot.initialize();
+    if (opts.complete === undefined && !_isGlobalAutoInitSuppressed()) TraceRoot._autoInitialize();
     const providerTraced = opts.complete === undefined && providerIntegrationTraces(opts.model);
     const text = providerTraced
       ? (await call(rendered)).text

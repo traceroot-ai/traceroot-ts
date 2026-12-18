@@ -22,9 +22,7 @@ const nonExporting: Tracer = new ProxyTracerProvider().getTracer(EVAL_TRACER_NAM
  */
 export function evalTracer(local = false): Tracer {
   if (local) return nonExporting;
-  if (process.env['TRACEROOT_API_KEY'] && !TraceRoot.isInitialized()) {
-    TraceRoot.initialize();
-  }
+  if (process.env['TRACEROOT_API_KEY']) TraceRoot._autoInitialize();
   return trace.getTracer(EVAL_TRACER_NAME);
 }
 

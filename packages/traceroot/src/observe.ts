@@ -1,10 +1,8 @@
 // src/observe.ts
 import { context, Context, Span as OtelSpan, SpanStatusCode, trace } from '@opentelemetry/api';
-import { isTracingSuppressed } from '@opentelemetry/core';
 import { OUTPUT_VALUE } from '@arizeai/openinference-semantic-conventions';
 import { applyCommonAttributes, trySerialize } from './attributes';
-import { _isGlobalAutoInitSuppressed } from './spans';
-import { inLocalEval } from './local-eval';
+import { _isGlobalAutoInitSuppressed, _isTracingOffOnPurpose } from './spans';
 import { ObserveOptions } from './types';
 import {
   assertValidTraceId,
@@ -38,7 +36,8 @@ function isAsyncGeneratorFunction(fn: unknown): boolean {
  * - If fn is an async generator function, the span stays open until the generator is
  *   exhausted and all yielded items are collected as output.
  * - Nested calls automatically become child spans via AsyncLocalStorage context propagation.
- * - Works as a no-op if traceroot is not initialized. Auto-initializes if TRACEROOT_API_KEY is set.
+ * - Works as a no-op if traceroot is not initialized. Auto-initializes if TRACEROOT_API_KEY is set,
+ *   unless initialize({ enabled: false }) was called.
  *
  * @example
  * // Auto-capture args as input, return value as output:
@@ -94,7 +93,7 @@ async function _observeRegular<A extends unknown[], T>(
 ): Promise<T> {
   if (process.env['TRACEROOT_API_KEY'] && !_isGlobalAutoInitSuppressed()) {
     const { TraceRoot } = await import('./traceroot');
-    if (!TraceRoot.isInitialized()) TraceRoot.initialize();
+    TraceRoot._autoInitialize();
   }
   _tracer ??= trace.getTracer('traceroot-ts');
   const tracer = _tracer;
@@ -114,7 +113,7 @@ async function _observeRegular<A extends unknown[], T>(
       // observe() call made from inside a local eval run's task) is a deliberate
       // choice, not a forgotten initialize() -- same exemption as startSpan()'s
       // analogous guard in spans.ts, local-run mark included.
-      if (!isTracingSuppressed(context.active()) && !inLocalEval() && !_hasWarnedUninit) {
+      if (!_isTracingOffOnPurpose() && !_hasWarnedUninit) {
         _hasWarnedUninit = true;
         console.warn(
           '[traceroot] observe() called but TraceRoot.initialize() was not called. Spans will not be recorded.',
@@ -183,7 +182,7 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
 ): AsyncGenerator<T> {
   if (process.env['TRACEROOT_API_KEY'] && !_isGlobalAutoInitSuppressed()) {
     const { TraceRoot } = await import('./traceroot');
-    if (!TraceRoot.isInitialized()) TraceRoot.initialize();
+    TraceRoot._autoInitialize();
   }
   _tracer ??= trace.getTracer('traceroot-ts');
   const tracer = _tracer;
@@ -205,7 +204,7 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
   if (force && span.isRecording()) warnIfForcingFailed(forcedId, span);
 
   if (!span.isRecording()) {
-    if (!isTracingSuppressed(context.active()) && !inLocalEval() && !_hasWarnedUninit) {
+    if (!_isTracingOffOnPurpose() && !_hasWarnedUninit) {
       _hasWarnedUninit = true;
       console.warn(
         '[traceroot] observe() called but TraceRoot.initialize() was not called. Spans will not be recorded.',
