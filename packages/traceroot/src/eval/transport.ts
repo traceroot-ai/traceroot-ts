@@ -4,7 +4,10 @@
 // (a non-network stand-in cloud transport) for deterministic tests.
 
 import type { EvalCase, Score } from './types';
-import type { EvalItemResult, UploadState } from './results';
+import type { EvalItemResult, EvalRunResult, UploadState } from './results';
+
+/** The run each `EvalCompletionError` hands back, kept off the error's own properties. */
+const handedBack = new WeakMap<EvalCompletionError, EvalRunResult>();
 
 /**
  * The evaluation ran, but the run could not be finalized on the platform.
@@ -14,14 +17,28 @@ import type { EvalItemResult, UploadState } from './results';
  * `completionError` property — so the real cause is never buried under a 400 from /complete. The
  * underlying transport error is held as data rather than as `cause`, so the user reads one error
  * instead of a chain.
+ *
+ * Every case ran, so the run is handed back whole on `result`, its upload state saying TraceRoot
+ * didn't confirm closing it (`closeConfirmed: false`): a caller can still save it, as the runner
+ * does.
  */
 export class EvalCompletionError extends Error {
   constructor(
     message: string,
     readonly completionError: unknown,
+    result?: EvalRunResult,
   ) {
     super(message);
     this.name = 'EvalCompletionError';
+    if (result !== undefined) handedBack.set(this, result);
+  }
+
+  /** The run that couldn't be closed. It holds every case's input and output, so it isn't kept on
+   *  the error itself: `JSON.stringify(err)`, `console.log(err)`, `console.log('%o', err)`,
+   *  `util.inspect(err, { showHidden: true })` and a copy of the error's own properties all leave
+   *  it out. Read it as `err.result`. */
+  get result(): EvalRunResult | undefined {
+    return handedBack.get(this);
   }
 }
 
