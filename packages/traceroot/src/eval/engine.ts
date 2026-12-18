@@ -376,6 +376,8 @@ export class CancelledError extends Error {
   localRunId?: string;
   runId?: string | null;
   uploadState?: UploadState;
+  evaluationKey?: string | null;
+  environment?: string;
   /** Set only when finalizing the cancelled run ALSO failed, or wasn't acknowledged within
    *  {@link CANCEL_SAVE_MS} — the cancellation stays the error, the finalization failure rides
    *  along (the run may still be 'running' on the platform). */
@@ -1097,6 +1099,10 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
       }
     }
   }
+  const retainedKey =
+    active instanceof PlatformTransport ? active.evaluationKey : options.evaluationKey;
+  const retainedEnvironment =
+    active instanceof PlatformTransport ? active.environment : environment;
   if (cancelled) {
     // Surface the run's real identity + upload so the caller's partial artifact stays associated
     // with the backend run that was created and finalized.
@@ -1104,6 +1110,8 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     err.localRunId = localRunId;
     err.runId = active.runId ?? null;
     err.uploadState = uploadState;
+    err.evaluationKey = retainedKey;
+    err.environment = retainedEnvironment;
     // Undefined unless closing the run failed or wasn't acknowledged in time (closeConfirmed is
     // then false): the run may still be 'running' on the platform, and that is worth handing back
     // with the cancellation.
@@ -1124,6 +1132,8 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     candidateVersion: candidateVersion ?? null,
     dataset: datasetRef,
     metadata: runMetadata,
+    evaluationKey: retainedKey,
+    environment: retainedEnvironment,
     // Retain the declared scorer policy so an explicit result.upload() can re-declare each metric's
     // threshold/direction rather than re-register policy-less. Captured from the scorers directly
     // (`specs` above), not the transport, so a local/Fake run — "run now, upload later" — keeps it.

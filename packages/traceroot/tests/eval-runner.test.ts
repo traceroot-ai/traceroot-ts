@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Emitter, runSuite } from '../src/eval';
+import { Emitter, EvalRunResult, runSuite } from '../src/eval';
 
 const EVAL_SRC = `
 import { Dataset, Evaluation, FakeTransport } from '${join(__dirname, '..', 'src', 'eval').replace(/\\/g, '/')}';
@@ -16,7 +16,7 @@ function route(x: any) { return { r: x.m === 'charge' ? 'billing' : 'general' };
 function accuracy(ctx: any) { return JSON.stringify(ctx.output) === JSON.stringify(ctx.expected) ? 1 : 0; }
 // Cloud-only: a run reports through a transport. This eval configures a non-network
 // FakeTransport (a real eval would report to the platform with credentials).
-export const routing = new Evaluation({ name: 'ticket-routing', dataset: ds, task: route, scorers: [accuracy], transport: new FakeTransport() });
+export const routing = new Evaluation({ name: 'ticket-routing', dataset: ds, task: route, scorers: [accuracy], evaluationKey: 'tickets-ci', environment: 'staging', transport: new FakeTransport() });
 `;
 
 let dir: string;
@@ -85,6 +85,12 @@ describe('runner', () => {
     assert.ok(existsSync(casesPath) && casesPath.endsWith('.cases.jsonl'));
     const runDoc = JSON.parse(readFileSync(runPath, 'utf8'));
     assert.equal(runDoc.kind, 'eval_run');
+    assert.equal(runDoc.evaluation_key, 'tickets-ci');
+    assert.equal(runDoc.environment, 'staging');
+    const loaded = EvalRunResult.load(runPath);
+    assert.equal(loaded.evaluationKey, 'tickets-ci');
+    assert.equal(loaded.environment, 'staging');
+    assert.equal(loaded.localRunId, done.local_run_id);
     assert.equal(runDoc.counts.cases, 2);
     assert.ok(!('input' in runDoc.cases[0])); // run.json carries metadata, not payloads
     const lines = readFileSync(casesPath, 'utf8')
