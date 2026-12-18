@@ -37,11 +37,38 @@ export const SPAN_KIND_MAP: Record<SpanType, string> = {
   scorer: 'EVALUATOR',
 };
 
+/** JSON.stringify replacer: a BigInt, or a boxed one, becomes its decimal string instead of throwing. */
+export function bigIntAsString(_key: string, value: unknown): unknown {
+  if (typeof value === 'bigint') return value.toString();
+  // A boxed BigInt from any realm (vm, iframe): valueOf reads its internal slot, and throws for an
+  // object that only fakes the tag.
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    Object.prototype.toString.call(value) === '[object BigInt]'
+  ) {
+    try {
+      return BigInt.prototype.valueOf.call(value).toString();
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
 export function trySerialize(value: unknown): string | undefined {
   try {
     return JSON.stringify(value);
-  } catch {
-    return undefined;
+  } catch (err) {
+    // Only a BigInt is worth a second pass: retried with it as its decimal string, the rest of the
+    // value is kept. Any other failure (a cycle, a throwing toJSON or getter) is not walked twice,
+    // and a value that serialized never pays for the slower replacer.
+    if (!(err instanceof TypeError && /BigInt/.test(err.message))) return undefined;
+    try {
+      return JSON.stringify(value, bigIntAsString);
+    } catch {
+      return undefined;
+    }
   }
 }
 

@@ -14,6 +14,7 @@ import {
   OI_TRACE_SESSION_ID,
   TOOL_NAME,
 } from './constants';
+import { bigIntAsString, trySerialize } from './attributes';
 import { SDK_VERSION } from './processor';
 import { forcedTraceRootContext } from './trace-id';
 import type { PiCodingAgentInstrumentation } from './types';
@@ -316,7 +317,8 @@ function capJsonWithMarker(json: string): string {
 
 // Caps each oversized string field AND array/object breadth while walking the tree, so
 // neither one huge field nor tens of thousands of small ones fully materialize first.
-function capFieldReplacer(_key: string, value: unknown): unknown {
+function capFieldReplacer(key: string, raw: unknown): unknown {
+  const value = bigIntAsString(key, raw);
   if (typeof value === 'string' && value.length > MAX_TOOL_IO_JSON_CHARS) {
     return value.slice(0, MAX_TOOL_IO_JSON_CHARS);
   }
@@ -371,15 +373,11 @@ function isToolCallPart(part: unknown): part is ToolCallPart {
 }
 
 // OpenAI-convention function-call `arguments` is a JSON *string*: keep a string
-// as-is, else serialize. A non-serializable value (circular/BigInt) collapses to
-// "" rather than throwing, so one bad arg can't drop the whole output.
+// as-is, else serialize. A non-serializable value (a cycle) collapses to "" rather
+// than throwing, so one bad arg can't drop the whole output.
 function toolCallArgumentsString(args: unknown): string {
   if (typeof args === 'string') return args;
-  try {
-    return JSON.stringify(args) ?? '';
-  } catch {
-    return '';
-  }
+  return trySerialize(args) ?? '';
 }
 
 // Output value for an assistant turn. A text-only turn stays a plain string
@@ -628,7 +626,7 @@ export function recordToolArgs(span: Span, toolName: string, args: unknown): voi
       setAttr(span, OI_INPUT_VALUE, capJsonWithMarker(serializedArgs));
     }
   } catch {
-    // args may contain circular refs or BigInt — skip rather than crash.
+    // args may contain circular refs — skip rather than crash.
   }
 }
 
@@ -645,7 +643,7 @@ export function closeToolSpan(
         setAttr(span, OI_OUTPUT_VALUE, capJsonWithMarker(serializedResult));
       }
     } catch {
-      // result may contain circular refs or BigInt — skip rather than crash.
+      // result may contain circular refs — skip rather than crash.
     }
   }
   if (isError) {
