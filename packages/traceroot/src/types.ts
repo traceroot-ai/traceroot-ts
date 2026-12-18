@@ -158,8 +158,8 @@ export interface InitializeOptions {
   enabled?: boolean;
   /**
    * Deployment environment tag (e.g. 'production', 'staging').
-   * Falls back to TRACEROOT_ENVIRONMENT env var.
-   * Stamped on every span as 'deployment.environment'.
+   * Falls back to TRACEROOT_ENVIRONMENT env var, then 'default'.
+   * Stamped on every span as 'traceroot.environment' and 'deployment.environment'.
    */
   environment?: string;
   /**
