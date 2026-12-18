@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { context, propagation, trace } from '@opentelemetry/api';
@@ -114,6 +115,47 @@ describe('startSpan()', () => {
     span.end();
     const [s] = exporter.getFinishedSpans();
     assert.equal(s.status.code, 2 /* SpanStatusCode.ERROR */);
+  });
+
+  it('setError does not throw on a value it cannot read or turn into a string', () => {
+    const { proxy: revoked, revoke } = Proxy.revocable({}, {});
+    revoke();
+    const trapping = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error('trap');
+        },
+      },
+    );
+    const trappingError = new Proxy(new Error('x'), {
+      get() {
+        throw new Error('trap');
+      },
+    });
+    const values = [
+      Object.create(null),
+      trapping,
+      revoked,
+      { code: Object.create(null), message: 'quota' },
+      trappingError,
+      Object.assign(new Error('quota'), { code: Object.create(null) }),
+    ];
+    for (const value of values) startSpan({ name: 'boom' }).setError(value).end();
+    const codes = exporter.getFinishedSpans().map((s) => s.status.code);
+    assert.deepEqual(codes, [2, 2, 2, 2, 2, 2] /* SpanStatusCode.ERROR */);
+  });
+
+  it('setError records an Error from another realm as itself', () => {
+    const error = vm.runInNewContext('new TypeError("nope")');
+    const span = startSpan({ name: 'boom' });
+    span.setError(error);
+    span.end();
+    const [s] = exporter.getFinishedSpans();
+    assert.equal(s.status.message, 'nope');
+    assert.equal(s.events[0].attributes?.['exception.type'], 'TypeError');
+    assert.equal(s.events[0].attributes?.['exception.message'], 'nope');
+    assert.equal(s.events[0].attributes?.['exception.stacktrace'], error.stack);
   });
 
   it('update({metadata}) does not throw on a circular object', () => {
