@@ -12,6 +12,7 @@ import {
   SPAN_METADATA,
   TOOL_NAME,
 } from './constants';
+import { getIntegrationTracer } from './integration-tracer';
 
 // Structural mirrors of the public read-surface of @openai/agents `Span` and `Trace`.
 // We can't use the SDK class types directly because they hold their state in
@@ -143,7 +144,7 @@ export function getSpanAttributes(data: SpanData): Record<string, string | numbe
 export class OpenAIAgentsProcessor {
   private readonly spanMap = new Map<string, OTelSpan>();
   private readonly ctxMap = new Map<string, Context>();
-  private readonly tracer = trace.getTracer('@traceroot-ai/openai-agents');
+  private readonly tracer = getIntegrationTracer('@traceroot-ai/openai-agents');
 
   async onTraceStart(t: OpenAIAgentsTrace): Promise<void> {
     const span = this.tracer.startSpan(t.name ?? 'Agent workflow', {

@@ -10,6 +10,7 @@ import {
   OI_TRACE_SESSION_ID,
   TOOL_NAME,
 } from './constants';
+import { getIntegrationTracer } from './integration-tracer';
 
 type ClaudeAgentSDKMessage = {
   type?: string;
@@ -727,7 +728,7 @@ function endInFlight(state: QueryState, status?: { code: SpanStatusCode; message
 function wrapQuery(
   original: NonNullable<ClaudeAgentSDKModule['query']>,
 ): NonNullable<ClaudeAgentSDKModule['query']> {
-  const tracer = trace.getTracer('@traceroot-ai/claude-agent-sdk');
+  const tracer = getIntegrationTracer('@traceroot-ai/claude-agent-sdk');
 
   return function wrappedQuery(
     params: ClaudeAgentSDKQueryParams,
