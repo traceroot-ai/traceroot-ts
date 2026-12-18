@@ -17,6 +17,7 @@ export type {
   SpanType,
   ObserveOptions,
   InitializeOptions,
+  McpInstrumentationModules,
   PiCodingAgentInstrumentation,
   Redact,
 } from './types';

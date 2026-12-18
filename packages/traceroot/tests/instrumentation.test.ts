@@ -31,6 +31,8 @@ describe('wireInstrumentations() lazy loading', () => {
           throw new Error('should not load bedrock instrumentation');
         if (request === '@arizeai/openinference-instrumentation-typesafe')
           throw new Error('should not load typesafe instrumentation');
+        if (request === '@arizeai/openinference-instrumentation-mcp')
+          throw new Error('should not load mcp instrumentation');
         return orig.apply(this, [request, ...rest]);
       };
       const { wireInstrumentations } = require('./src/instrumentation.ts');
@@ -93,6 +95,34 @@ describe('wireInstrumentations() lazy loading', () => {
       };
       const { wireInstrumentations } = require('./src/instrumentation.ts');
       wireInstrumentations({ claudeAgentSDK: { query: function() {} } });
+      console.log('OK');
+    `);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.ok(result.stdout.includes('OK'));
+  });
+
+  it('mcp path loads MCPInstrumentation and forwards transport modules to manuallyInstrument', () => {
+    const result = runScript(`
+      const Module = require('node:module');
+      const orig = Module._load;
+      let received = null;
+      Module._load = function(request, ...rest) {
+        if (request === '@arizeai/openinference-instrumentation-mcp') {
+          return {
+            MCPInstrumentation: class {
+              manuallyInstrument(mods) {
+                received = mods;
+              }
+            },
+          };
+        }
+        return orig.apply(this, [request, ...rest]);
+      };
+      const { wireInstrumentations, isProviderInstrumented } = require('./src/instrumentation.ts');
+      const sentinel = { clientStdioModule: { StdioClientTransport: {} } };
+      wireInstrumentations({ mcp: sentinel });
+      if (received !== sentinel) throw new Error('expected sentinel transport modules');
+      if (!isProviderInstrumented('mcp')) throw new Error('expected mcp to be marked instrumented');
       console.log('OK');
     `);
     assert.equal(result.status, 0, result.stderr || result.stdout);
