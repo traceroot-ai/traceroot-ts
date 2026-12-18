@@ -18,6 +18,7 @@ export type {
   ObserveOptions,
   InitializeOptions,
   PiCodingAgentInstrumentation,
+  OpenInferenceInstrumentation,
   Redact,
 } from './types';
 export type { UsingAttributesOptions } from './usingAttributes';

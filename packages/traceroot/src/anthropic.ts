@@ -126,13 +126,16 @@ interface AnthropicInstrumentor extends Instrumentation {
   manuallyInstrument(moduleRef: unknown): void;
   init(): InstrumentationModuleDefinition<unknown> | InstrumentationModuleDefinition<unknown>[];
 }
-type Constructor = new (options?: { tracerProvider?: TracerProvider }) => AnthropicInstrumentor;
+type Constructor = new (options?: {
+  tracerProvider?: TracerProvider;
+  instrumentationConfig?: { enabled?: boolean };
+}) => AnthropicInstrumentor;
 
 export function withAnthropicFallback(Base: Constructor): Constructor {
   const modules = new WeakMap<object, Set<unknown>>();
   return class extends Base {
-    constructor() {
-      super({ tracerProvider: fallbackProvider(trace.getTracerProvider()) });
+    constructor(options?: ConstructorParameters<Constructor>[0]) {
+      super({ ...options, tracerProvider: fallbackProvider(trace.getTracerProvider()) });
     }
 
     private remember(moduleRef: unknown): void {
