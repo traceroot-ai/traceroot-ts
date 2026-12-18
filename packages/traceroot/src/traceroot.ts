@@ -9,6 +9,7 @@ import {
 } from '@opentelemetry/api';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { FetchSpanExporter, isWorkerd } from './fetch-exporter';
 import {
   OpenInferenceBatchSpanProcessor,
   OpenInferenceSimpleSpanProcessor,
@@ -226,12 +227,14 @@ export class TraceRoot {
     };
     const target = resolveExportTarget(baseUrl, apiKey, sdkHeaders, options.internalExport);
 
-    const otlpExporter = new OTLPTraceExporter({
-      url: target.url,
-      headers: target.headers,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      compression: 'gzip' as any,
-    });
+    const otlpExporter = isWorkerd()
+      ? new FetchSpanExporter({ url: target.url, headers: target.headers })
+      : new OTLPTraceExporter({
+          url: target.url,
+          headers: target.headers,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          compression: 'gzip' as any,
+        });
     const redactingExporter =
       options.redact !== undefined
         ? new RedactingSpanExporter(otlpExporter, options.redact)
@@ -359,9 +362,7 @@ export class TraceRoot {
     try {
       wireInstrumentations(options.instrumentModules);
     } catch (err) {
-      trace.disable();
-      context.disable();
-      propagation.disable();
+      disableGlobals();
       void _provider.shutdown().catch(() => {});
       _provider = undefined;
       _redactingExporter = undefined;
@@ -410,10 +411,9 @@ export class TraceRoot {
       _resetObserveState();
 
       // Release the global tracer/context/propagation registration so a later
-      // initialize() re-registers cleanly instead of losing to this dead provider.
-      trace.disable();
-      context.disable();
-      propagation.disable();
+      // initialize() re-registers instead of losing to this dead provider (see
+      // disableGlobals() for the one exception on workerd).
+      disableGlobals();
     }
   }
 
@@ -427,6 +427,23 @@ export class TraceRoot {
     // TRACEROOT_HOST_URL env fallback — matching the module-load invariant above.
     _baseUrl = undefined;
     _isInitialized = false;
+  }
+}
+
+/**
+ * Release the global tracer, context and propagation registrations. Each on its own:
+ * workerd does not implement AsyncLocalStorage.disable(), so context.disable() throws
+ * there, and that must not skip the others or replace the error a caller sees. On workerd
+ * the context manager therefore stays registered, and the next initialize() keeps using
+ * it; it is the same AsyncLocalStorage-based manager, so tracing is unaffected.
+ */
+function disableGlobals(): void {
+  for (const api of [trace, context, propagation]) {
+    try {
+      api.disable();
+    } catch (err) {
+      diag.debug('[traceroot] could not release a global OpenTelemetry registration', err);
+    }
   }
 }
 
@@ -444,7 +461,5 @@ export function _resetForTesting(): void {
   _resetProcessorState();
   _resetObserveState();
   _resetGitContextCache();
-  trace.disable();
-  context.disable();
-  propagation.disable();
+  disableGlobals();
 }
