@@ -1,5 +1,12 @@
 // src/processor.ts
-import { diag, trace as otelTrace, Attributes, Context, Span } from '@opentelemetry/api';
+import {
+  diag,
+  trace as otelTrace,
+  Attributes,
+  Context,
+  Span,
+  TraceFlags,
+} from '@opentelemetry/api';
 import { ExportResult, ExportResultCode } from '@opentelemetry/core';
 import { ReadableSpan, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base';
 import {
@@ -103,6 +110,9 @@ export interface TraceRootSpanProcessorOptions {
  * the Vercel AI SDK is in use, OpenInference attribute enrichment.
  */
 export class TraceRootSpanProcessor implements SpanProcessor {
+  // Must skip unsampled spans, as the SDK's Simple/Batch processors do: a span this processor
+  // drops still reaches inner.onEnd, marked unsampled (see unsampled()), so an inner processor
+  // that exported unconditionally would export it.
   private readonly inner: SpanProcessor; // ← WIDENED from BatchSpanProcessor | SimpleSpanProcessor
 
   private readonly _environment: string | undefined;
@@ -257,9 +267,13 @@ export class TraceRootSpanProcessor implements SpanProcessor {
             'Further drops will not be logged.',
         );
       }
+      this.inner.onEnd(unsampled(span));
       return;
     }
-    if (this._exportSpan !== undefined && !shouldExport(this._exportSpan, span)) return;
+    if (this._exportSpan !== undefined && !shouldExport(this._exportSpan, span)) {
+      this.inner.onEnd(unsampled(span));
+      return;
+    }
     this.inner.onEnd(span);
   }
 
@@ -344,6 +358,15 @@ function shouldExport(predicate: (span: ReadableSpan) => boolean, span: Readable
     diag.warn('[traceroot] exportSpan threw; exporting the span', err);
     return true;
   }
+}
+
+/**
+ * A dropped span, marked unsampled so the inner processor sees it end without exporting it. It
+ * saw the span start: OpenInference's processor tracks each trace until its last span ends.
+ */
+function unsampled(span: ReadableSpan): ReadableSpan {
+  const spanContext = { ...span.spanContext(), traceFlags: TraceFlags.NONE };
+  return Object.assign(Object.create(span), { spanContext: () => spanContext });
 }
 
 function isBookkeeping(key: string): boolean {
