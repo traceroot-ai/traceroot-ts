@@ -8,7 +8,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { gunzipSync } from 'node:zlib';
 import { trace } from '@opentelemetry/api';
-import { TraceRoot, _resetForTesting } from '../src/traceroot';
+import { TraceRoot, TraceRootExportError, _resetForTesting } from '../src/traceroot';
 import { startSpan, _resetSpansState } from '../src/spans';
 import { isInternalMode } from '../src/trace-id';
 
@@ -52,8 +52,11 @@ interface CapturedRequest {
   body: Buffer;
 }
 
-/** Start a local capture server responding with `statusCode` to every request. */
-function startCaptureServer(statusCode: number): Promise<{
+/** Start a local capture server responding with `statusCode` (and `body`) to every request. */
+function startCaptureServer(
+  statusCode: number,
+  body = '',
+): Promise<{
   port: number;
   server: http.Server;
   nextRequest: () => Promise<CapturedRequest>;
@@ -72,7 +75,7 @@ function startCaptureServer(statusCode: number): Promise<{
         pending.push(captured);
       }
       res.statusCode = statusCode;
-      res.end();
+      res.end(body);
     });
   });
   return new Promise((resolve) => {
@@ -239,8 +242,19 @@ describe('flush() failure contract', () => {
       });
       const root = startSpan({ name: 'denied', traceId: FORCED });
       root.end();
-      // The SDK does not swallow export failures — the consumer decides.
-      await assert.rejects(TraceRoot.flush());
+      // The SDK does not swallow export failures — the consumer decides. The
+      // rejection is a real Error carrying the status, not the raw array the
+      // OTel batch processor raises (whose message JSON-stringifies away).
+      const rejected: unknown = await TraceRoot.flush().then(
+        () => null,
+        (err: unknown) => err,
+      );
+      if (!(rejected instanceof TraceRootExportError))
+        assert.fail(`expected TraceRootExportError, got ${String(rejected)}`);
+      assert.ok(rejected instanceof Error);
+      assert.equal(rejected.statusCode, 403);
+      assert.match(rejected.message, /TraceRoot export failed: 403/);
+      assert.equal(rejected.errors.length, 1);
       // The process (and tracer) keeps working after the rejection.
       const again = startSpan({ name: 'still-alive' });
       assert.doesNotThrow(() => again.end());
@@ -270,7 +284,13 @@ describe('flush() failure contract', () => {
       root.end();
       // shutdown() flushes on the way out; a denied export makes it reject —
       // the state cleanup below must still happen despite the rejection.
-      await assert.rejects(TraceRoot.shutdown());
+      const rejected: unknown = await TraceRoot.shutdown().then(
+        () => null,
+        (err: unknown) => err,
+      );
+      if (!(rejected instanceof TraceRootExportError))
+        assert.fail(`expected TraceRootExportError, got ${String(rejected)}`);
+      assert.equal(rejected.statusCode, 403);
       assert.equal(TraceRoot.isInitialized(), false);
       assert.equal(isInternalMode(), false);
     } finally {
@@ -279,6 +299,69 @@ describe('flush() failure contract', () => {
       await TraceRoot.shutdown().catch(() => {});
       _resetForTesting();
       _resetSpansState(); // drop the cached module tracer so the next test re-resolves it
+      server.close();
+      server.closeAllConnections?.();
+    }
+  });
+
+  it("flush({ onError: 'log' }) resolves and logs, so a serverless handler still returns its result", async () => {
+    const { port, server } = await startCaptureServer(401, '{"detail":"Invalid API key"}');
+    const logged: string[] = [];
+    const restoreError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.join(' '));
+    };
+    try {
+      TraceRoot.initialize({
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: 'tr-not-a-real-key',
+      });
+      const root = startSpan({ name: 'handler', traceId: FORCED });
+      root.end();
+      // The docs' serverless pattern, made safe: the handler's own result is
+      // returned even though the export behind it was rejected (401).
+      await assert.doesNotReject(() => TraceRoot.flush({ onError: 'log' }));
+      assert.ok(
+        logged.some(
+          (line) => /TraceRoot export failed: 401/.test(line) && line.includes('Invalid API key'),
+        ),
+        `failure logged with status + detail, got: ${logged.join(' | ')}`,
+      );
+    } finally {
+      console.error = restoreError;
+      await TraceRoot.shutdown().catch(() => {});
+      _resetForTesting();
+      _resetSpansState();
+      server.close();
+      server.closeAllConnections?.();
+    }
+  });
+
+  it("shutdown({ onError: 'log' }) resolves, logs, and still resets state", async () => {
+    const { port, server } = await startCaptureServer(401, '{"detail":"Invalid API key"}');
+    const logged: string[] = [];
+    const restoreError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push(args.join(' '));
+    };
+    try {
+      TraceRoot.initialize({
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiKey: 'tr-not-a-real-key',
+      });
+      const root = startSpan({ name: 'denied', traceId: FORCED });
+      root.end();
+      // The `try { ... } finally { await TraceRoot.shutdown(...) }` docs
+      // pattern must not turn a successful script into exit code 1.
+      await assert.doesNotReject(() => TraceRoot.shutdown({ onError: 'log' }));
+      assert.ok(logged.some((line) => /TraceRoot export failed: 401/.test(line)));
+      assert.equal(TraceRoot.isInitialized(), false);
+      assert.equal(isInternalMode(), false);
+    } finally {
+      console.error = restoreError;
+      await TraceRoot.shutdown().catch(() => {});
+      _resetForTesting();
+      _resetSpansState();
       server.close();
       server.closeAllConnections?.();
     }

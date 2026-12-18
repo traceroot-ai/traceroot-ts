@@ -1,6 +1,6 @@
 // src/index.ts
 import { TraceRoot } from './traceroot';
-export { TraceRoot };
+export { TraceRoot, TraceRootExportError } from './traceroot';
 /** Top-level convenience alias for TraceRoot.initialize(...). */
 export const initialize = TraceRoot.initialize.bind(TraceRoot);
 export { observe } from './observe';
@@ -17,6 +17,8 @@ export type {
   SpanType,
   ObserveOptions,
   InitializeOptions,
+  FlushOptions,
+  ShutdownOptions,
   PiCodingAgentInstrumentation,
   Redact,
 } from './types';
