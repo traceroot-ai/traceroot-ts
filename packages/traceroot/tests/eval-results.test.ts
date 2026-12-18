@@ -168,6 +168,30 @@ describe('EvalRunResult.toJSON', () => {
     });
     assert.equal(older.uploadState.closeConfirmed, true);
   });
+
+  it('round-trips evaluationKey and environment, and defaults older artifacts cleanly', () => {
+    const run = makeRunResult(
+      'City lookup',
+      [item('a', [{ name: 'acc', value: 1 }])],
+      { status: 'uploaded', dashboardUrl: null },
+      { evaluationKey: 'capitals-ci', environment: 'staging' },
+    );
+    const json = run.toJSON() as any;
+    assert.equal(json.evaluation_key, 'capitals-ci');
+    assert.equal(json.environment, 'staging');
+    const reloaded = EvalRunResult.fromJSON(JSON.parse(JSON.stringify(json)));
+    assert.equal(reloaded.evaluationKey, 'capitals-ci');
+    assert.equal(reloaded.environment, 'staging');
+
+    const older = EvalRunResult.fromJSON({
+      kind: 'eval_run',
+      evaluation_name: 'City lookup',
+      cases: [],
+      upload: { status: 'uploaded', dashboard_url: null },
+    });
+    assert.equal(older.evaluationKey, null);
+    assert.equal(older.environment, 'evaluation');
+  });
 });
 
 describe('counts block (Python parity)', () => {

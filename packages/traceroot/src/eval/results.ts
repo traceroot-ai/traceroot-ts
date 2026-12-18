@@ -244,6 +244,8 @@ export interface EvalRunResultInit {
   dataset?: RunDatasetRef | null;
   runId?: string | null;
   metadata?: Record<string, unknown> | null;
+  evaluationKey?: string | null;
+  environment?: string;
   scorerSpecs?: ScorerSpec[] | null;
   emittedMetrics?: Record<string, string[]> | null;
 }
@@ -259,6 +261,10 @@ export class EvalRunResult {
   dataset: RunDatasetRef | null;
   runId: string | null;
   metadata: Record<string, unknown> | null;
+  /** Retained so an explicit upload() re-registers under the same stable evaluation identity and
+   *  environment instead of falling back to the display name and 'evaluation'. */
+  evaluationKey: string | null;
+  environment: string;
   // Declared scorer policy (name/version/value_type/direction/threshold) captured at run time.
   // Retained so an explicit upload() re-declares each metric's threshold/direction to the platform
   // instead of re-registering policy-less — otherwise a re-upload's per-score `passed` verdicts
@@ -279,6 +285,8 @@ export class EvalRunResult {
     this.dataset = init.dataset ?? null;
     this.runId = init.runId ?? null;
     this.metadata = init.metadata ?? null;
+    this.evaluationKey = init.evaluationKey ?? null;
+    this.environment = init.environment ?? 'evaluation';
     this.scorerSpecs = init.scorerSpecs ?? null;
     this.emittedMetrics = init.emittedMetrics ?? null;
   }
@@ -320,6 +328,8 @@ export class EvalRunResult {
     return {
       schema_version: '1',
       name: this.name,
+      evaluation_key: this.evaluationKey,
+      environment: this.environment,
       local_run_id: this.localRunId,
       run_id: this.runId,
       candidate_version: this.candidateVersion,
@@ -384,6 +394,8 @@ export class EvalRunResult {
         : null,
       runId: d.run_id ?? null,
       metadata: d.metadata ?? null,
+      evaluationKey: d.evaluation_key ?? null,
+      environment: d.environment || 'evaluation',
       scorerSpecs: d.scorer_specs ?? null,
       emittedMetrics: d.emitted_metrics ?? null,
     });
@@ -428,6 +440,8 @@ export class EvalRunResult {
         : null,
       runId: d.run_id ?? null,
       metadata: d.metadata ?? null,
+      evaluationKey: d.evaluation_key ?? null,
+      environment: d.environment || 'evaluation',
     });
   }
 
@@ -462,20 +476,40 @@ export class EvalRunResult {
           ]),
         ],
         candidateVersion: this.candidateVersion,
+        environment: this.environment,
         datasetVersionId: this.dataset.datasetVersionId,
         clientRunId: this.localRunId,
+        evaluationKey: this.evaluationKey,
         // Re-declare each metric's threshold/direction (captured at run time) so a re-upload's
         // per-score `passed` matches the original run instead of registering policy-less. null (an
         // older/loaded run without specs) falls back to names.
         scorerSpecs: this.scorerSpecs ?? undefined,
       });
-    } else if (this.scorerSpecs && 'scorerSpecs' in active) {
-      // An EXPLICIT transport gets the same retained policy the auto-built one above gets: without
-      // it a caller-supplied PlatformTransport registers policy-less and every replayed numeric
-      // score comes back without its `passed` verdict. Feature-detected rather than instanceof'd
-      // so no import of ./platform is needed, and specs the caller set themselves always win.
-      const withSpecs = active as { scorerSpecs?: ScorerSpec[] };
-      if (withSpecs.scorerSpecs === undefined) withSpecs.scorerSpecs = this.scorerSpecs;
+    } else {
+      if (this.scorerSpecs && 'scorerSpecs' in active) {
+        // An EXPLICIT transport gets the same retained policy the auto-built one above gets: without
+        // it a caller-supplied PlatformTransport registers policy-less and every replayed numeric
+        // score comes back without its `passed` verdict. Feature-detected rather than instanceof'd
+        // so no import of ./platform is needed, and specs the caller set themselves always win.
+        const withSpecs = active as { scorerSpecs?: ScorerSpec[] };
+        if (withSpecs.scorerSpecs === undefined) withSpecs.scorerSpecs = this.scorerSpecs;
+      }
+      if (this.evaluationKey != null && 'evaluationKey' in active) {
+        const withKey = active as { evaluationKey?: string | null };
+        if (withKey.evaluationKey == null) withKey.evaluationKey = this.evaluationKey;
+      }
+      if ('environment' in active) {
+        const withEnv = active as {
+          environment?: string;
+          hasExplicitEnvironment?: boolean;
+        };
+        if (
+          !withEnv.hasExplicitEnvironment &&
+          ('hasExplicitEnvironment' in active || withEnv.environment === 'evaluation')
+        ) {
+          withEnv.environment = this.environment;
+        }
+      }
     }
     const datasetName = this.dataset ? this.dataset.datasetId : '<inline>';
     // Preserve the run's metadata/provenance on re-upload instead of registering with null.
@@ -554,6 +588,8 @@ export interface MakeRunResultOptions {
   dataset?: RunDatasetRef | null;
   localRunId?: string;
   metadata?: Record<string, unknown> | null;
+  evaluationKey?: string | null;
+  environment?: string;
   scorerSpecs?: ScorerSpec[] | null;
   emittedMetrics?: Record<string, string[]> | null;
 }

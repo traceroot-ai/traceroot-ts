@@ -459,6 +459,8 @@ export function writeArtifacts(
     run_id: result.runId,
     created_at: o.createdAt ?? nowIso(),
     evaluation_name: result.name,
+    evaluation_key: result.evaluationKey,
+    environment: result.environment,
     status: o.status,
     candidate_version: o.candidateVersion,
     run_mode: o.runMode,
@@ -646,10 +648,26 @@ async function runOne(
       cancelled = true;
       isFinal = false;
       const ce = err instanceof CancelledError ? err : undefined;
+      const activeTransport = reporting ? evaluation.transport : undefined;
+      const transportKey =
+        activeTransport && 'evaluationKey' in activeTransport
+          ? (activeTransport as { evaluationKey?: string | null }).evaluationKey
+          : null;
+      const transportEnv =
+        activeTransport && 'environment' in activeTransport
+          ? (activeTransport as { environment?: string; hasExplicitEnvironment?: boolean })
+          : undefined;
+      const effectiveKey = transportKey ?? evaluation.evaluationKey ?? null;
+      const effectiveEnv =
+        evaluation.environment !== undefined && !transportEnv?.hasExplicitEnvironment
+          ? evaluation.environment
+          : (transportEnv?.environment ?? evaluation.environment ?? 'evaluation');
       result = partialResult(evaluation, collected, candidateVersion, {
         localRunId: ce?.localRunId,
         runId: ce?.runId,
         uploadState: ce?.uploadState,
+        evaluationKey: effectiveKey,
+        environment: effectiveEnv,
       });
     } else {
       throw err;
@@ -703,7 +721,13 @@ function partialResult(
   evaluation: Evaluation,
   collected: EvalItemResult[],
   candidateVersion: string | null,
-  run?: { localRunId?: string; runId?: string | null; uploadState?: UploadState },
+  run?: {
+    localRunId?: string;
+    runId?: string | null;
+    uploadState?: UploadState;
+    evaluationKey?: string | null;
+    environment?: string;
+  },
 ): EvalRunResult {
   const data = evaluation.dataset;
   let datasetId = 'ds_inline';
@@ -738,6 +762,9 @@ function partialResult(
       runId: run?.runId ?? null,
       candidateVersion,
       dataset,
+      evaluationKey:
+        run?.evaluationKey !== undefined ? run.evaluationKey : (evaluation.evaluationKey ?? null),
+      environment: run?.environment ?? evaluation.environment ?? 'evaluation',
     },
   );
 }
