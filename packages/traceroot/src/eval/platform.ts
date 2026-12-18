@@ -496,7 +496,9 @@ export class PlatformTransport implements EvalTransport {
   retryAttempts = RETRY_ATTEMPTS;
   retryBaseDelayMs = RETRY_BASE_DELAY_MS;
   private readonly candidateVersion: string;
-  private readonly environment: string;
+  /** The environment the run registers under. Mutable (like `evaluationKey`) so a result's
+   *  retained identity can be copied onto an explicit transport on `upload()`. */
+  environment: string;
   private readonly datasetVersionId: string | null;
   private readonly clientRunId: string | null;
   private readonly apiKey: string;
