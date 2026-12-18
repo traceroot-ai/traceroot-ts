@@ -250,6 +250,14 @@ describe('starting the SDK from TRACEROOT_API_KEY', () => {
     await assertExports();
   });
 
+  it('keeps the redact from initialize() when it starts again after shutdown()', async () => {
+    TraceRoot.initialize({ redact: () => ({}) });
+    await TraceRoot.shutdown();
+    await observe({ name: 'probe' }, async () => 'secret output');
+    assert.equal(await exported('probe'), true);
+    assert.equal(await exported('secret output'), false);
+  });
+
   it('follows TRACEROOT_ENABLED as it is when the call is traced', async () => {
     setEnv('TRACEROOT_ENABLED', 'false');
     TraceRoot.initialize();

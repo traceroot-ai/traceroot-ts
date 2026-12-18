@@ -395,9 +395,10 @@ export class TraceRoot {
   }
 
   /** @internal Start the SDK for a traced call, unless the caller turned tracing off with
-   *  initialize({ enabled: false }). Every automatic start goes through here. */
+   *  initialize({ enabled: false }). Every automatic start goes through here, and keeps the
+   *  caller's redact: without it, spans and eval results would leave unredacted. */
   static _autoInitialize(): void {
-    if (!_isInitialized && !_autoInitDisabled) TraceRoot.initialize();
+    if (!_isInitialized && !_autoInitDisabled) TraceRoot.initialize({ redact: _redact });
   }
 
   /**
