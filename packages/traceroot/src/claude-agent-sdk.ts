@@ -1,5 +1,6 @@
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import type { Context, Span as OTelSpan } from '@opentelemetry/api';
+import { isDeepStrictEqual } from 'node:util';
 import {
   OI_INPUT_VALUE,
   OI_LLM_MODEL_NAME,
@@ -24,6 +25,9 @@ type ClaudeAgentSDKMessage = {
   parent_tool_use_id?: string | null;
   result?: string;
   usage?: ClaudeUsage;
+  modelUsage?: ClaudeModelUsage;
+  // Sent by newer Agent SDK versions, but not in their types.
+  model_usage_since_last_result?: ClaudeModelUsage;
   num_turns?: number;
   session_id?: string;
   total_cost_usd?: number;
@@ -36,6 +40,17 @@ type ClaudeUsage = {
   cache_read_input_tokens?: number;
   cache_creation_input_tokens?: number;
 };
+
+// Usage per model, by the name that was asked for.
+type ClaudeModelUsage = Record<
+  string,
+  {
+    inputTokens?: number;
+    outputTokens?: number;
+    cacheReadInputTokens?: number;
+    cacheCreationInputTokens?: number;
+  } | null
+>;
 
 type ClaudeAgentSDKQueryParams = {
   prompt?: string | AsyncIterable<ClaudeAgentSDKMessage>;
@@ -98,6 +113,9 @@ type PendingCall = {
   startTime: Date;
 };
 
+// The keys are base model names. `model` is the name to show.
+type UsageByModel = Map<string, { model: string; usage: ClaudeUsage }>;
+
 type QueryState = {
   activeLLMSpansByParent: Map<string, ActiveLLMSpanState>;
   agentIdToToolUseId: Map<string, string>;
@@ -106,10 +124,17 @@ type QueryState = {
   // One per agent: the messages of parallel agents interleave.
   pendingCallsByParent: Map<string, PendingCall>;
   querySpan: OTelSpan;
+  // The last result's usage of the whole query.
+  queryTotals?: ClaudeModelUsage;
   rawSubagentToolUseIdToToolUseId: Map<string, string>;
+  // What the LLM spans have.
+  recordedUsage: UsageByModel;
   subagents: Map<string, SubagentState>;
   toolUseToParent: Map<string, string | null>;
   tools: Map<string, ToolState>;
+  // Whether the totals are this query's alone and every LLM span has counts. Unset while only a
+  // result can show that the session is new.
+  totalsUsable?: boolean;
   tracer: ReturnType<typeof trace.getTracer>;
   // What main-loop LLM spans have recorded since the last result message.
   turnUsage: ClaudeUsage;
@@ -120,6 +145,9 @@ const WRAPPED = Symbol.for('traceroot.claude_agent_sdk.wrapped');
 const ROOT_LLM_PARENT_KEY = '__root__';
 const LLM_SPAN_NAME = 'anthropic.messages.create';
 const QUERY_SPAN_NAME = 'ClaudeAgent.query';
+const UNATTRIBUTED_USAGE_SPAN_NAME = 'ClaudeAgent.unattributed_usage';
+const UNATTRIBUTED_USAGE_OUTPUT =
+  "Usage the Agent SDK reported for the whole query, but not for any single model call. This isn't a model response.";
 
 const OI_SPAN_KIND_VALUE = {
   AGENT: 'AGENT',
@@ -139,6 +167,7 @@ const RESULT_USAGE_KEYS = [
   'cache_read_input_tokens',
   'cache_creation_input_tokens',
 ] as const;
+const USAGE_KEYS = ['input_tokens', ...RESULT_USAGE_KEYS] as const;
 
 const GEN_AI_ATTRIBUTES = {
   RESPONSE_MODEL: 'gen_ai.response.model',
@@ -156,6 +185,7 @@ const CLAUDE_AGENT_ATTRIBUTES = {
   TOOL_USE_COUNT: 'claude_agent_sdk.tool_use_count',
   TOOL_USE_ID: 'claude_agent_sdk.tool_use_id',
   TOTAL_COST_USD: 'claude_agent_sdk.total_cost_usd',
+  UNATTRIBUTED_USAGE: 'claude_agent_sdk.unattributed_usage',
 } as const;
 
 function tryStringify(value: unknown): string | undefined {
@@ -199,11 +229,10 @@ function setUsageAttributes(span: OTelSpan, usage: ClaudeUsage | undefined): voi
   const prompt = (usage.input_tokens ?? 0) + cacheRead + cacheCreation;
   const completion = usage.output_tokens ?? 0;
 
-  if (prompt > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_PROMPT, prompt);
-  if (completion > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_COMPLETION, completion);
-  if (prompt > 0 || completion > 0) {
-    span.setAttribute(LLM_TOKEN_ATTRIBUTES.TOTAL, prompt + completion);
-  }
+  // Also when they are 0: traceroot estimates the tokens of a span without counts from its text.
+  span.setAttribute(OI_LLM_TOKEN_COUNT_PROMPT, prompt);
+  span.setAttribute(OI_LLM_TOKEN_COUNT_COMPLETION, completion);
+  span.setAttribute(LLM_TOKEN_ATTRIBUTES.TOTAL, prompt + completion);
   if (cacheRead > 0) {
     span.setAttribute(LLM_TOKEN_ATTRIBUTES.CACHE_READ, cacheRead);
   }
@@ -223,6 +252,39 @@ function getMessageModel(
   options: ClaudeAgentSDKQueryOptions | undefined,
 ): string | undefined {
   return message.message?.model ?? options?.model;
+}
+
+// The model that answers can be named differently from the one that was asked for: with a provider
+// prefix, a date or a version on one side only. A gateway's own names stay whole.
+function baseModelName(model: string): string {
+  if (!model.includes('claude-')) return model;
+  return model
+    .replace(/^.*?(?=claude-)/, '')
+    .replace(/-v\d+(:\d+)?$/, '')
+    .replace(/[-@]\d{8}$/, '');
+}
+
+function addUsage(byModel: UsageByModel, model: string, usage: ClaudeUsage, sign = 1): void {
+  const name = baseModelName(model);
+  const entry = byModel.get(name) ?? { model, usage: {} };
+  for (const key of USAGE_KEYS) {
+    const count = usage[key] ?? 0;
+    // Anything but a number spoils the sum. Then nothing is added.
+    entry.usage[key] = (entry.usage[key] ?? 0) + (typeof count === 'number' ? sign * count : NaN);
+  }
+  byModel.set(name, entry);
+}
+
+// The totals of a resumed session can include its earlier queries. Undefined with options that can
+// resume one without saying so.
+function startsNewSession(options: ClaudeAgentSDKQueryOptions | undefined): boolean | undefined {
+  if (options?.resume || options?.continue) return false;
+  const custom =
+    Object.keys(options?.executableArgs ?? {}).length > 0 ||
+    Object.keys(options?.extraArgs ?? {}).length > 0 ||
+    options?.pathToClaudeCodeExecutable ||
+    options?.spawnClaudeCodeProcess;
+  return custom ? undefined : true;
 }
 
 function llmParentKey(parentToolUseId: string | null | undefined): string {
@@ -601,15 +663,16 @@ function emitLLMSpan(state: QueryState, call: PendingCall, endTime: Date): void 
   if (output.length > 0) {
     setJsonAttribute(span, OI_OUTPUT_VALUE, output);
   }
+  const usage = getUsage(lastMessage) ?? {};
+  addUsage(state.recordedUsage, String(model), usage);
+  if (!parentToolUseId) {
+    for (const key of RESULT_USAGE_KEYS) {
+      state.turnUsage[key] = (state.turnUsage[key] ?? 0) + (usage[key] ?? 0);
+    }
+  }
   span.setStatus({ code: SpanStatusCode.OK });
   span.end(endTime);
   state.activeLLMSpansByParent.delete(parentKey);
-  if (!parentToolUseId) {
-    const usage = getUsage(lastMessage);
-    for (const key of RESULT_USAGE_KEYS) {
-      state.turnUsage[key] = (state.turnUsage[key] ?? 0) + (usage?.[key] ?? 0);
-    }
-  }
 }
 
 function flushPendingCall(state: QueryState, parentKey: string, now: Date): void {
@@ -646,8 +709,22 @@ function adjustPendingAssistantUsageFromResult(
   const lastMessage = messages?.at(-1);
   if (!finalUsage || !messages || !lastMessage?.message?.usage) return;
 
-  // The app already has this message, so the adjusted counts go on a copy.
+  // Part of the turn's usage can belong to another model: in plan mode, after a fallback or an API
+  // error, or when a call broke off before its first message. Then the spans for unattributed usage
+  // get it, if the totals allow them.
+  const model = String(getMessageModel(lastMessage, state.params.options));
   const lastUsage = { ...lastMessage.message.usage };
+  const own: UsageByModel = new Map();
+  addUsage(own, model, lastUsage);
+  const rest = unattributedUsage(state, own);
+  if (rest) {
+    const left = rest.get(baseModelName(model))!.usage;
+    const missing = (key: (typeof RESULT_USAGE_KEYS)[number]) =>
+      (finalUsage[key] ?? 0) - (state.turnUsage[key] ?? 0) - (lastUsage[key] ?? 0);
+    if (RESULT_USAGE_KEYS.some((key) => missing(key) > left[key]!)) return;
+  }
+
+  // The app already has this message, so the adjusted counts go on a copy.
   messages[messages.length - 1] = {
     ...lastMessage,
     message: { ...lastMessage.message, usage: lastUsage },
@@ -659,6 +736,52 @@ function adjustPendingAssistantUsageFromResult(
   for (const key of RESULT_USAGE_KEYS) {
     const remaining = (finalUsage[key] ?? 0) - (state.turnUsage[key] ?? 0);
     if (remaining > (lastUsage[key] ?? 0)) lastUsage[key] = remaining;
+  }
+}
+
+// What the query's totals have beyond the recorded usage. Undefined if they can't be used.
+function unattributedUsage(state: QueryState, pending?: UsageByModel): UsageByModel | undefined {
+  if (!state.totalsUsable || !state.queryTotals) return undefined;
+  const rest: UsageByModel = new Map();
+  for (const recorded of [state.recordedUsage, pending ?? new Map()] as UsageByModel[]) {
+    for (const { model, usage } of recorded.values()) addUsage(rest, model, usage, -1);
+  }
+  for (const [model, total] of Object.entries(state.queryTotals)) {
+    // [1m] asks for the long context window. Messages don't have it.
+    addUsage(rest, model.replace(/\[1m\]$/, ''), {
+      input_tokens: total?.inputTokens,
+      output_tokens: total?.outputTokens,
+      cache_read_input_tokens: total?.cacheReadInputTokens,
+      cache_creation_input_tokens: total?.cacheCreationInputTokens,
+    });
+  }
+  // Totals below what the spans have don't cover the same calls, or name a model differently.
+  const counts = [...rest.values()].flatMap(({ usage }) => Object.values(usage));
+  return counts.every((count) => count >= 0) ? rest : undefined;
+}
+
+// The Agent SDK doesn't send every call, and the output count on some messages is a placeholder.
+// What the query's totals have beyond the LLM spans goes on one more span per model.
+function emitUnattributedUsage(state: QueryState, now: Date): void {
+  for (const { model, usage } of unattributedUsage(state)?.values() ?? []) {
+    if (USAGE_KEYS.every((key) => !usage[key])) continue;
+    const span = state.tracer.startSpan(
+      UNATTRIBUTED_USAGE_SPAN_NAME,
+      {
+        attributes: {
+          [OI_SPAN_KIND]: OI_SPAN_KIND_VALUE.LLM,
+          [CLAUDE_AGENT_ATTRIBUTES.UNATTRIBUTED_USAGE]: true,
+          // Shown in the trace view, where the span would look like an empty model call.
+          [OI_OUTPUT_VALUE]: UNATTRIBUTED_USAGE_OUTPUT,
+        },
+        startTime: now,
+      },
+      state.ctx,
+    );
+    setCommonModel(span, model);
+    setUsageAttributes(span, usage);
+    span.setStatus({ code: SpanStatusCode.OK });
+    span.end(now);
   }
 }
 
@@ -698,6 +821,8 @@ function processMessage(
   }
 
   if (message.type === 'assistant') {
+    // traceroot estimates a span without counts from its text. The totals would count it again.
+    if (!getUsage(message)) state.totalsUsable = false;
     const now = new Date();
     const messageId = message.message?.id;
     const parentKey = llmParentKey(message.parent_tool_use_id);
@@ -722,6 +847,13 @@ function processMessage(
 
   if (message.type === 'result') {
     const now = new Date();
+    const sinceLastResult = message.model_usage_since_last_result;
+    const noTotalsYet = Object.keys(state.queryTotals ?? {}).length === 0;
+    if (sinceLastResult && noTotalsYet && state.totalsUsable !== false) {
+      // On the first result with usage of a new session, this is the same as the totals.
+      state.totalsUsable = isDeepStrictEqual(sinceLastResult, message.modelUsage);
+    }
+    state.queryTotals = message.modelUsage;
     adjustPendingAssistantUsageFromResult(state, message);
     // Background subagents can go on after the result.
     notePendingCallsEnd(state, now);
@@ -766,6 +898,7 @@ function endInFlight(state: QueryState, status?: { code: SpanStatusCode; message
   state.agentIdToToolUseId.clear();
   state.rawSubagentToolUseIdToToolUseId.clear();
   state.toolUseToParent.clear();
+  emitUnattributedUsage(state, now);
 }
 
 function wrapQuery(
@@ -803,9 +936,11 @@ function wrapQuery(
           pendingCallsByParent: new Map(),
           querySpan,
           rawSubagentToolUseIdToToolUseId: new Map(),
+          recordedUsage: new Map(),
           subagents: new Map(),
           toolUseToParent: new Map(),
           tools: new Map(),
+          totalsUsable: startsNewSession(params.options),
           tracer,
           turnUsage: {},
         };
