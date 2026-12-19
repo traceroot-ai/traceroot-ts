@@ -85,7 +85,7 @@ before(async () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const gp = trace.getTracerProvider() as any;
   const delegate = typeof gp.getDelegate === 'function' ? gp.getDelegate() : gp;
-  const proc = (delegate._registeredSpanProcessors as unknown[]).find(
+  const proc = (delegate._activeSpanProcessor._spanProcessors as unknown[]).find(
     (p) => p instanceof TraceRootSpanProcessor,
   );
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

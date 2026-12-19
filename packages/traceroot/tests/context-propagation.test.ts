@@ -11,8 +11,7 @@ describe('async context propagation', () => {
 
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
 
@@ -39,8 +38,8 @@ describe('async context propagation', () => {
     const b = spans.find((s) => s.name === 'span-b')!;
 
     // Neither should have a parent
-    assert.equal(a.parentSpanId, undefined);
-    assert.equal(b.parentSpanId, undefined);
+    assert.equal(a.parentSpanContext?.spanId, undefined);
+    assert.equal(b.parentSpanContext?.spanId, undefined);
   });
 
   it('nested observe() inside parallel calls are children of their own parent only', async () => {
@@ -63,10 +62,10 @@ describe('async context propagation', () => {
     const childA = spans.find((s) => s.name === 'child-a')!;
     const childB = spans.find((s) => s.name === 'child-b')!;
 
-    assert.equal(childA.parentSpanId, parentA.spanContext().spanId);
-    assert.equal(childB.parentSpanId, parentB.spanContext().spanId);
+    assert.equal(childA.parentSpanContext?.spanId, parentA.spanContext().spanId);
+    assert.equal(childB.parentSpanContext?.spanId, parentB.spanContext().spanId);
     // Cross-bleed check
-    assert.notEqual(childA.parentSpanId, parentB.spanContext().spanId);
-    assert.notEqual(childB.parentSpanId, parentA.spanContext().spanId);
+    assert.notEqual(childA.parentSpanContext?.spanId, parentB.spanContext().spanId);
+    assert.notEqual(childB.parentSpanContext?.spanId, parentA.spanContext().spanId);
   });
 });
