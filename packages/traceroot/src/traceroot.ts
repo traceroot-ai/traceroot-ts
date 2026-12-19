@@ -12,7 +12,7 @@ import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import {
   OpenInferenceBatchSpanProcessor,
   OpenInferenceSimpleSpanProcessor,
-} from '@arizeai/openinference-vercel';
+} from './vercel-span-processors';
 import { InitializeOptions, Redact } from './types';
 import {
   RedactingSpanExporter,
@@ -32,6 +32,7 @@ import {
   _resetGitContextCache,
 } from './git_context';
 import { ContextIdGenerator, _resetTraceIdState, _setInternalMode } from './trace-id';
+import { warnAboutNewerApi } from './api-version-check';
 import { assertValidProjectId, _resetProjectIdState } from './project-id';
 
 const DEFAULT_BASE_URL = 'https://app.traceroot.ai';
@@ -341,6 +342,7 @@ export class TraceRoot {
         ? (globalProvider as { getDelegate: () => unknown }).getDelegate()
         : globalProvider;
     _tracingActive = delegate === _provider;
+    if (_tracingActive) warnAboutNewerApi();
     if (!_tracingActive) {
       console.error(
         '[traceroot] tracer-provider registration was rejected: another OpenTelemetry ' +
