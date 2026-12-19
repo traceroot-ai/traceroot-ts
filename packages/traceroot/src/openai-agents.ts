@@ -86,13 +86,15 @@ function chatCompletionUsage(
   const usage = (Array.isArray(output) ? output[0] : undefined)?.usage as
     | { prompt_tokens?: unknown; completion_tokens?: unknown }
     | undefined;
-  if (typeof usage?.prompt_tokens !== 'number') return undefined;
-  if (usage.prompt_tokens === 0 && !usage.completion_tokens) return undefined;
-  return {
-    input_tokens: usage.prompt_tokens,
-    output_tokens:
-      typeof usage.completion_tokens === 'number' ? usage.completion_tokens : undefined,
-  };
+  const prompt = tokenCount(usage?.prompt_tokens);
+  const completion = tokenCount(usage?.completion_tokens);
+  if (prompt === undefined || (prompt === 0 && !completion)) return undefined;
+  return { input_tokens: prompt, output_tokens: completion };
+}
+
+// A token count is a finite, non-negative number; anything else is left out rather than priced.
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 export function getSpanAttributes(data: SpanData): Record<string, string | number | boolean> {
@@ -114,8 +116,10 @@ export function getSpanAttributes(data: SpanData): Record<string, string | numbe
       if (data.input != null) attrs[OI_INPUT_VALUE] = JSON.stringify(data.input);
       if (data.output != null) attrs[OI_OUTPUT_VALUE] = JSON.stringify(data.output);
       const usage = data.usage ?? chatCompletionUsage(data.output);
-      if (usage?.input_tokens != null) attrs[OI_LLM_TOKEN_COUNT_PROMPT] = usage.input_tokens;
-      if (usage?.output_tokens != null) attrs[OI_LLM_TOKEN_COUNT_COMPLETION] = usage.output_tokens;
+      const input = tokenCount(usage?.input_tokens);
+      const output = tokenCount(usage?.output_tokens);
+      if (input !== undefined) attrs[OI_LLM_TOKEN_COUNT_PROMPT] = input;
+      if (output !== undefined) attrs[OI_LLM_TOKEN_COUNT_COMPLETION] = output;
       break;
     }
     case 'response': {
