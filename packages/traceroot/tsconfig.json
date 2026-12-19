@@ -3,6 +3,12 @@
     "target": "ES2022",
     "module": "CommonJS",
     "moduleResolution": "Node",
+    "baseUrl": ".",
+    "paths": {
+      "@arizeai/openinference-vercel/utils": [
+        "./node_modules/@arizeai/openinference-vercel/dist/src/utils"
+      ]
+    },
     "lib": ["ES2022"],
     "outDir": "./dist",
     "rootDir": "./src",
