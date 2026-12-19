@@ -16,8 +16,9 @@ const realFetch = globalThis.fetch;
 const realWarn = console.warn;
 let provider: NodeTracerProvider;
 beforeEach(() => {
-  provider = new NodeTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(new InMemorySpanExporter()));
+  provider = new NodeTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(new InMemorySpanExporter())],
+  });
   provider.register();
 });
 afterEach(async () => {

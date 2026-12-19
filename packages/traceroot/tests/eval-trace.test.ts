@@ -23,8 +23,7 @@ let provider: NodeTracerProvider;
 
 beforeEach(() => {
   exporter = new InMemorySpanExporter();
-  provider = new NodeTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+  provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
   provider.register();
 });
 afterEach(async () => {
@@ -54,9 +53,9 @@ describe('span hierarchy', () => {
     assert.deepEqual(spans.map((s) => s.name).sort(), ['evaluation-item', 'exact', 'task']);
     const by = byName(spans);
     const rootId = by['evaluation-item'].spanContext().spanId;
-    assert.equal(by['evaluation-item'].parentSpanId, undefined);
-    assert.equal(by['task'].parentSpanId, rootId);
-    assert.equal(by['exact'].parentSpanId, rootId); // sibling of task, under root
+    assert.equal(by['evaluation-item'].parentSpanContext?.spanId, undefined);
+    assert.equal(by['task'].parentSpanContext?.spanId, rootId);
+    assert.equal(by['exact'].parentSpanContext?.spanId, rootId); // sibling of task, under root
   });
 
   it('user observe() span nests under the task span', async () => {
@@ -71,7 +70,7 @@ describe('span hierarchy', () => {
     });
     const by = byName(exporter.getFinishedSpans());
     assert.ok(by['inner_llm']);
-    assert.equal(by['inner_llm'].parentSpanId, by['task'].spanContext().spanId);
+    assert.equal(by['inner_llm'].parentSpanContext?.spanId, by['task'].spanContext().spanId);
   });
 });
 
@@ -96,8 +95,8 @@ describe('concurrency isolation', () => {
       assert.deepEqual(traceSpans.map((s) => s.name).sort(), ['evaluation-item', 'exact', 'task']);
       const by = byName(traceSpans);
       const rootId = by['evaluation-item'].spanContext().spanId;
-      assert.equal(by['task'].parentSpanId, rootId);
-      assert.equal(by['exact'].parentSpanId, rootId);
+      assert.equal(by['task'].parentSpanContext?.spanId, rootId);
+      assert.equal(by['exact'].parentSpanContext?.spanId, rootId);
     }
   });
 });
@@ -207,7 +206,7 @@ describe('llm judge trace', () => {
     const llm = by['llm_judge:conciseness'];
     const scorer = by['conciseness']; // scorer span named by the judge
     assert.ok(llm, 'expected a nested llm_judge span');
-    assert.equal(llm.parentSpanId, scorer.spanContext().spanId); // nested under the scorer
+    assert.equal(llm.parentSpanContext?.spanId, scorer.spanContext().spanId); // nested under the scorer
     assert.match(String(llm.attributes['input.value']), /ANSWER/); // rendered prompt in
     assert.match(String(llm.attributes['output.value']), /0\.8/); // model response out
   });
@@ -238,7 +237,7 @@ describe('llm judge trace', () => {
       const by = byName(exporter.getFinishedSpans());
       const llm = by['llm_judge:conciseness'];
       assert.ok(llm, 'a custom complete must be self-instrumented, integration or not');
-      assert.equal(llm.parentSpanId, by['conciseness'].spanContext().spanId); // nested under scorer
+      assert.equal(llm.parentSpanContext?.spanId, by['conciseness'].spanContext().spanId); // nested under scorer
       assert.equal(result.itemResults[0].scores[0].value, 0.8); // judge still ran + scored
     } finally {
       __setInstrumentedProvidersForTest([]); // reset for other tests

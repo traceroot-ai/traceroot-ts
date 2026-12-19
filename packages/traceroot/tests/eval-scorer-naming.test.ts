@@ -16,8 +16,9 @@ import { _resetSpansState } from '../src/spans';
 const realFetch = globalThis.fetch;
 let provider: NodeTracerProvider;
 beforeEach(() => {
-  provider = new NodeTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(new InMemorySpanExporter()));
+  provider = new NodeTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(new InMemorySpanExporter())],
+  });
   provider.register();
 });
 afterEach(async () => {

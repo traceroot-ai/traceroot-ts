@@ -17,8 +17,7 @@ describe('attribute mapping', () => {
 
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
   afterEach(async () => {
@@ -59,8 +58,7 @@ describe('startSpan()', () => {
   let provider: NodeTracerProvider;
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
   afterEach(async () => {
@@ -105,7 +103,7 @@ describe('startSpan()', () => {
     const spans = exporter.getFinishedSpans();
     const c = spans.find((x) => x.name === 'child')!;
     const p = spans.find((x) => x.name === 'parent')!;
-    assert.equal(c.parentSpanId, p.spanContext().spanId);
+    assert.equal(c.parentSpanContext?.spanId, p.spanContext().spanId);
   });
 
   it('setError marks the span status ERROR', () => {
@@ -130,8 +128,7 @@ describe('usingSpan() nesting', () => {
   let provider: NodeTracerProvider;
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
   afterEach(async () => {
@@ -148,7 +145,7 @@ describe('usingSpan() nesting', () => {
     parent.end();
     const spans = exporter.getFinishedSpans();
     const tool = spans.find((s) => s.name === 'GetWeather')!;
-    assert.equal(tool.parentSpanId, parent.spanId);
+    assert.equal(tool.parentSpanContext?.spanId, parent.spanId);
     assert.equal(tool.attributes['openinference.span.kind'], 'TOOL');
   });
 });
@@ -158,8 +155,7 @@ describe('getCurrentSpan() + updateCurrentSpan usage', () => {
   let provider: NodeTracerProvider;
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
   afterEach(async () => {
@@ -204,8 +200,7 @@ describe('streaming turn (customer shape)', () => {
   let provider: NodeTracerProvider;
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
   afterEach(async () => {
@@ -242,7 +237,7 @@ describe('streaming turn (customer shape)', () => {
     const spans = exporter.getFinishedSpans();
     const llm = spans.find((s) => s.name === 'anthropic.messages.create')!;
     const tool = spans.find((s) => s.name === 'GetWeather')!;
-    assert.equal(tool.parentSpanId, llm.spanContext().spanId); // NESTED
+    assert.equal(tool.parentSpanContext?.spanId, llm.spanContext().spanId); // NESTED
     assert.equal(llm.attributes['llm.token_count.prompt'], 42); // GROSS tokens
     assert.equal(llm.attributes['llm.token_count.prompt_details.cache_write'], 2);
     assert.equal(llm.attributes['output.value'], JSON.stringify('chunk-achunk-b'));
@@ -256,8 +251,7 @@ describe('attributes escape-hatch', () => {
   let provider: NodeTracerProvider;
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
   afterEach(async () => {
@@ -328,8 +322,7 @@ describe('branch coverage: getCurrentSpan + applyUsage edges', () => {
   let provider: NodeTracerProvider;
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
   afterEach(async () => {
@@ -373,8 +366,10 @@ describe('startSpan() trace-id forcing', () => {
     // The forcing generator must be on the GLOBALLY REGISTERED provider. The later
     // TraceRoot.initialize() calls only flip internal-mode state — their register()
     // is a silent no-op because this provider is already the global one.
-    provider = new NodeTracerProvider({ idGenerator: new ContextIdGenerator() });
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({
+      idGenerator: new ContextIdGenerator(),
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+    });
     provider.register();
   });
 
@@ -404,7 +399,7 @@ describe('startSpan() trace-id forcing', () => {
     assert.ok(exported);
     assert.equal(exported.spanContext().traceId, FORCED);
     // Genuine root on the wire — the receiving route keys rootness on absent parent.
-    assert.equal(exported.parentSpanId, undefined);
+    assert.equal(exported.parentSpanContext?.spanId, undefined);
   });
 
   it('forces a fresh root even when called under an active span', () => {
@@ -421,7 +416,7 @@ describe('startSpan() trace-id forcing', () => {
     ambient.end();
     const exported = exporter.getFinishedSpans().find((s) => s.name === 'run');
     assert.ok(exported);
-    assert.equal(exported.parentSpanId, undefined);
+    assert.equal(exported.parentSpanContext?.spanId, undefined);
     assert.notEqual(ambient.traceId, FORCED);
   });
 

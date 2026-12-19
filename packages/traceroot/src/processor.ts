@@ -177,11 +177,11 @@ export class TraceRootSpanProcessor implements SpanProcessor {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const spanName = ((span as any).name as string) ?? '';
 
-    // `span.name` and `span.parentSpanId` are not on the public @opentelemetry/api
+    // `span.name` and `span.parentSpanContext` are not on the public @opentelemetry/api
     // Span interface but are stable internal fields on the SDK implementation.
     const parentSpanId: string | undefined =
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ((span as any).parentSpanId as string | undefined) ||
+      ((span as any).parentSpanContext?.spanId as string | undefined) ||
       (parentSpan?.spanContext?.()?.spanId as string | undefined);
 
     // Project attribution: the OTel context the span was started under is primary
@@ -233,6 +233,8 @@ export class TraceRootSpanProcessor implements SpanProcessor {
       if (projectId !== undefined) this._projectIdBySpanId.set(spanId, projectId);
     }
 
+    addLegacySpanFields(span);
+
     // Cast required: inner processor expects the internal sdk-trace-base Span,
     // but the SpanProcessor interface uses the public @opentelemetry/api Span.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -270,6 +272,19 @@ export class TraceRootSpanProcessor implements SpanProcessor {
   shutdown(): Promise<void> {
     return this.inner.shutdown();
   }
+}
+
+/**
+ * OpenTelemetry 2.x renamed `parentSpanId` and `instrumentationLibrary`. Keep the old names on
+ * live spans: @arizeai/openinference-vercel 2.x treats a span without `parentSpanId` as a trace
+ * root (it renames it and sets its status), and `exportSpan` callbacks may read either one.
+ */
+function addLegacySpanFields(span: Span): void {
+  const { parentSpanContext, instrumentationScope } = span as unknown as Partial<ReadableSpan>;
+  Object.defineProperties(span, {
+    parentSpanId: { value: parentSpanContext?.spanId, writable: true, configurable: true },
+    instrumentationLibrary: { value: instrumentationScope, writable: true, configurable: true },
+  });
 }
 
 /**
