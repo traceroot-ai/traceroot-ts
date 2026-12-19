@@ -145,6 +145,23 @@ describe('getSpanAttributes()', () => {
     }
   });
 
+  it('response: leaves out cached and reasoning counts that are negative or not finite', () => {
+    const attrs = getSpanAttributes({
+      type: 'response',
+      _response: {
+        usage: {
+          input_tokens: 598,
+          input_tokens_details: { cached_tokens: -1 },
+          output_tokens: 53,
+          output_tokens_details: { reasoning_tokens: Number.NaN },
+        },
+      },
+    } as never);
+    assert.equal(attrs['llm.token_count.prompt'], 598);
+    assert.equal(attrs['llm.token_count.prompt_details.cache_read'], undefined);
+    assert.equal(attrs['llm.token_count.completion_details.reasoning'], undefined);
+  });
+
   it('generation: omits token counts when usage absent', () => {
     const attrs = getSpanAttributes({ type: 'generation' });
     assert.equal(attrs['llm.token_count.prompt'], undefined);

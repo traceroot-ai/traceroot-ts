@@ -37,12 +37,15 @@ function run(
 describe('OpenAI Agents runs record the model call usage', () => {
   for (const api of ['responses', 'chat'] as const) {
     for (const stream of [false, true]) {
-      it(`${api}, stream=${stream}: one LLM span with the call's input and output tokens`, () => {
+      it(`${api}, stream=${stream}: one LLM span with the call's tokens`, () => {
         const { requests, usage } = run(api, stream);
         assert.equal(requests, 1);
         assert.equal(usage.length, 1);
         assert.equal(usage[0].prompt, 598);
         assert.equal(usage[0].completion, 53);
+        // Without the cache read, all 598 input tokens are priced as new input.
+        assert.equal(usage[0].cacheRead, 100);
+        assert.equal(usage[0].reasoning, 20);
       });
     }
   }
