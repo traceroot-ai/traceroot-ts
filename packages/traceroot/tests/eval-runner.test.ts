@@ -99,4 +99,57 @@ describe('runner', () => {
     const events = await collect([evalFile], { filter: ['nope'], mode: 'list', reporting: true });
     assert.equal(events.find((e) => e.type === 'definitions').evaluations.length, 0);
   });
+
+  it('cancelled run preserves evaluationKey and environment in the partial artifact', async () => {
+    const ac = new AbortController();
+    (globalThis as Record<string, unknown>).__cancelEvalTest = () => ac.abort();
+    const cancelEvalFile = join(dir, 'cancel_key_eval.ts');
+    writeFileSync(
+      cancelEvalFile,
+      `
+import { Dataset, Evaluation, FakeTransport } from '${join(__dirname, '..', 'src', 'eval').replace(/\\/g, '/')}';
+const ds = new Dataset('cities');
+ds.add({ m: 'a' }, { id: 'c0', expected: 'a' });
+ds.add({ m: 'b' }, { id: 'c1', expected: 'b' });
+let i = 0;
+async function task(x: any) {
+  i += 1;
+  if (i === 2) {
+    (globalThis as any).__cancelEvalTest();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return x.m;
+}
+function ok() { return 1; }
+export const ev = new Evaluation({
+  name: 'City lookup',
+  dataset: ds,
+  task,
+  scorers: [ok],
+  evaluationKey: 'capitals-ci',
+  environment: 'staging',
+  maxConcurrency: 1,
+  transport: new FakeTransport(),
+});
+`,
+    );
+    const out = join(dir, 'cancel-runs');
+    const events: Record<string, any>[] = [];
+    try {
+      const cancelled = await runSuite(
+        [cancelEvalFile],
+        { reporting: true, out_dir: out },
+        new Emitter((ln) => events.push(JSON.parse(ln))),
+        ac.signal,
+      );
+      assert.equal(cancelled, true);
+      const done = events.find((e) => e.type === 'evaluation_completed')!;
+      const runDoc = JSON.parse(readFileSync(done.artifact.run as string, 'utf8'));
+      assert.equal(runDoc.status, 'incomplete');
+      assert.equal(runDoc.evaluation_key, 'capitals-ci');
+      assert.equal(runDoc.environment, 'staging');
+    } finally {
+      delete (globalThis as Record<string, unknown>).__cancelEvalTest;
+    }
+  });
 });

@@ -496,7 +496,8 @@ export class PlatformTransport implements EvalTransport {
   retryAttempts = RETRY_ATTEMPTS;
   retryBaseDelayMs = RETRY_BASE_DELAY_MS;
   private readonly candidateVersion: string;
-  private readonly environment: string;
+  environment: string;
+  readonly hasExplicitEnvironment: boolean;
   private readonly datasetVersionId: string | null;
   private readonly clientRunId: string | null;
   private readonly apiKey: string;
@@ -518,6 +519,7 @@ export class PlatformTransport implements EvalTransport {
     this.scorerSpecs = opts.scorerSpecs;
     this.candidateVersion = opts.candidateVersion || 'sdk';
     this.environment = opts.environment ?? 'evaluation';
+    this.hasExplicitEnvironment = opts.environment !== undefined;
     this.datasetVersionId = opts.datasetVersionId ?? null;
     this.clientRunId = opts.clientRunId ?? null;
     this.evaluationKey = opts.evaluationKey ?? null;
