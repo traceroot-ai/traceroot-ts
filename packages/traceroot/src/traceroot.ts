@@ -9,10 +9,7 @@ import {
 } from '@opentelemetry/api';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
-import {
-  OpenInferenceBatchSpanProcessor,
-  OpenInferenceSimpleSpanProcessor,
-} from './vercel-span-processors';
+import { createVercelSpanProcessor } from './vercel-span-processors';
 import { InitializeOptions, Redact } from './types';
 import {
   RedactingSpanExporter,
@@ -303,16 +300,16 @@ export class TraceRoot {
     // These processors enrich spans emitted by Vercel AI SDK's experimental_telemetry
     // with OpenInference semantic conventions (model name, token counts, IO, etc.)
     // before they reach the OTLP exporter. All other SDK spans pass through unchanged.
-    const innerProcessor = options.disableBatch
-      ? new OpenInferenceSimpleSpanProcessor({ exporter })
-      : new OpenInferenceBatchSpanProcessor({
-          exporter,
-          config: {
+    const innerProcessor = createVercelSpanProcessor(
+      exporter,
+      options.disableBatch
+        ? undefined
+        : {
             scheduledDelayMillis: flushIntervalSec * 1000,
             maxExportBatchSize: flushAt,
             exportTimeoutMillis: timeoutSec * 1000,
           },
-        });
+    );
 
     _provider = new NodeTracerProvider(
       target.internal ? { idGenerator: new ContextIdGenerator() } : {},

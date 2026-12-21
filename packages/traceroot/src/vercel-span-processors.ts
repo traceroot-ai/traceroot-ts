@@ -1,10 +1,5 @@
 // src/vercel-span-processors.ts
-//
-// The two span processors of @arizeai/openinference-vercel 2.x (Apache-2.0), built on this
-// package's own @opentelemetry/sdk-trace-base. Upstream's entry point loads sdk-trace-base without
-// declaring it, so it crashes on import whenever the package manager does not hoist that package.
-// The attribute mapping still comes from upstream, through its public ./utils entry.
-import { SpanStatusCode, type Context } from '@opentelemetry/api';
+import { createRequire } from 'node:module';
 import {
   BatchSpanProcessor,
   SimpleSpanProcessor,
@@ -12,123 +7,71 @@ import {
   type ReadableSpan,
   type Span,
   type SpanExporter,
+  type SpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
-import { addOpenInferenceAttributesToSpan } from '@arizeai/openinference-vercel/utils';
 
-type Aggregate = { active: number; failed: boolean; message?: string; isAISDK: boolean };
-type Mutable = { name: string; status: { code: SpanStatusCode; message?: string } };
-
-function isAISDKSpan(span: ReadableSpan): boolean {
-  const { 'operation.name': name, 'ai.operationId': id } = span.attributes;
-  return (
-    (typeof name === 'string' && name.startsWith('ai.')) ||
-    (typeof id === 'string' && id.startsWith('ai.')) ||
-    Object.keys(span.attributes).some((key) => key.startsWith('gen_ai.') || key.startsWith('ai.'))
-  );
-}
-
-function errorOf(span: ReadableSpan): { message?: string } | undefined {
-  if (span.status.code === SpanStatusCode.ERROR) return { message: span.status.message };
-  if (span.attributes['ai.response.finishReason'] === 'error')
-    return { message: 'ai.response.finishReason=error' };
-  const reasons = span.attributes['gen_ai.response.finish_reasons'];
-  if (Array.isArray(reasons) && (reasons as unknown[]).includes('error'))
-    return { message: 'gen_ai.response.finish_reasons includes error' };
-  return span.events.some((event) => event.name === 'exception')
-    ? { message: 'exception' }
-    : undefined;
-}
-
-/** Renames AI SDK roots to their operation name and settles the status of AI SDK spans. */
-class AISDKTraces {
-  private readonly traces = new Map<string, Aggregate>();
-
-  onStart(span: Span): void {
-    const { traceId } = span.spanContext();
-    const trace = this.traces.get(traceId);
-    if (trace) trace.active += 1;
-    else this.traces.set(traceId, { active: 1, failed: false, isAISDK: false });
-  }
-
-  onEnd(span: ReadableSpan): void {
-    addOpenInferenceAttributesToSpan(span);
-    const { traceId } = span.spanContext();
-    const trace = this.traces.get(traceId);
-    const isAISDK = isAISDKSpan(span);
-    const isRoot = span.parentSpanId == null;
-    // Ended spans refuse updateName() and setStatus(), so write the fields directly.
-    const ended = span as unknown as Mutable;
-    if (trace) {
-      trace.isAISDK ||= isAISDK;
-      const error = trace.isAISDK ? errorOf(span) : undefined;
-      if (error) {
-        trace.failed = true;
-        trace.message ??= error.message;
-      }
+export function createVercelSpanProcessor(
+  exporter: SpanExporter,
+  config?: BufferConfig,
+): SpanProcessor {
+  let upstream: typeof import('@arizeai/openinference-vercel');
+  try {
+    // Loading at initialization keeps the SDK import independent of module hoisting.
+    // A literal require also lets consumer bundlers include the installed processors.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    upstream = require('@arizeai/openinference-vercel');
+  } catch (error) {
+    // OpenInference 2.x imports sdk-trace-base without declaring it for runtime use.
+    if (
+      error instanceof Error &&
+      (error as NodeJS.ErrnoException).code === 'MODULE_NOT_FOUND' &&
+      error.message.split('\n')[0] === "Cannot find module '@opentelemetry/sdk-trace-base'"
+    ) {
+      return createUnhoistedVercelSpanProcessor(exporter, config);
     }
-    const operation = span.attributes['operation.name'];
-    if (isRoot && isAISDK && typeof operation === 'string' && operation.length > 0) {
-      // Keep a framework's own ai.* name when operation.name is something unrelated.
-      if (!(span.name.startsWith('ai.') && !operation.startsWith('ai.'))) ended.name = operation;
-    }
-    if (!trace) return;
-    if (trace.isAISDK && isAISDK && span.status.code === SpanStatusCode.UNSET) {
-      ended.status =
-        isRoot && trace.failed
-          ? { code: SpanStatusCode.ERROR, message: trace.message }
-          : { code: SpanStatusCode.OK };
-    }
-    trace.active -= 1;
-    if (trace.active <= 0) this.traces.delete(traceId);
+    throw error;
   }
-
-  clear(): void {
-    this.traces.clear();
-  }
+  return config
+    ? new upstream.OpenInferenceBatchSpanProcessor({ exporter, config })
+    : new upstream.OpenInferenceSimpleSpanProcessor({ exporter });
 }
 
-export class OpenInferenceSimpleSpanProcessor extends SimpleSpanProcessor {
-  private readonly traces = new AISDKTraces();
-  constructor({ exporter }: { exporter: SpanExporter }) {
-    super(exporter);
-  }
-  onStart(span: Span, parentContext: Context): void {
-    this.traces.onStart(span);
-    super.onStart(span, parentContext);
-  }
-  onEnd(span: ReadableSpan): void {
-    this.traces.onEnd(span);
-    super.onEnd(span);
-  }
-  async shutdown(): Promise<void> {
-    this.traces.clear();
-    return super.shutdown();
-  }
-  async forceFlush(): Promise<void> {
-    this.traces.clear();
-    return super.forceFlush();
-  }
-}
-
-export class OpenInferenceBatchSpanProcessor extends BatchSpanProcessor {
-  private readonly traces = new AISDKTraces();
-  constructor({ exporter, config }: { exporter: SpanExporter; config?: BufferConfig }) {
-    super(exporter, config);
-  }
-  onStart(span: Span, parentContext: Context): void {
-    this.traces.onStart(span);
-    super.onStart(span, parentContext);
-  }
-  onEnd(span: ReadableSpan): void {
-    this.traces.onEnd(span);
-    super.onEnd(span);
-  }
-  async shutdown(): Promise<void> {
-    this.traces.clear();
-    return super.shutdown();
-  }
-  async forceFlush(): Promise<void> {
-    this.traces.clear();
-    return super.forceFlush();
-  }
+/** @internal Use TraceRoot's OpenTelemetry dependency when OpenInference cannot resolve its own. */
+export function createUnhoistedVercelSpanProcessor(
+  exporter: SpanExporter,
+  config?: BufferConfig,
+): SpanProcessor {
+  // In the published 2.x package the span aggregation module sits beside the public utils
+  // entry and has no runtime dependency on sdk-trace-base. Use that installed version's
+  // naming, attribute and status rules with TraceRoot's own OpenTelemetry processor.
+  const requireFromVercel = createRequire(require.resolve('@arizeai/openinference-vercel/utils'));
+  const { TraceAggregateManager } = requireFromVercel('./TraceAggregateManager') as {
+    TraceAggregateManager: new () => {
+      onStart(span: Span): void;
+      onEnd(span: ReadableSpan): void;
+      clear(): void;
+    };
+  };
+  const aggregates = new TraceAggregateManager();
+  const processor = config
+    ? new BatchSpanProcessor(exporter, config)
+    : new SimpleSpanProcessor(exporter);
+  return {
+    onStart(span, parentContext) {
+      aggregates.onStart(span);
+      processor.onStart(span, parentContext);
+    },
+    onEnd(span) {
+      aggregates.onEnd(span);
+      processor.onEnd(span);
+    },
+    forceFlush() {
+      aggregates.clear();
+      return processor.forceFlush();
+    },
+    shutdown() {
+      aggregates.clear();
+      return processor.shutdown();
+    },
+  };
 }
