@@ -20,6 +20,18 @@ export interface PiCodingAgentInstrumentation {
   config?: PiInstrumentationConfig;
 }
 
+/**
+ * An OpenInference instrumentation passed in by the caller, for runtimes where the SDK
+ * cannot load it by name (Cloudflare Workers). For example
+ * `{ module: anthropic, instrumentation: AnthropicInstrumentation }`.
+ */
+export interface OpenInferenceInstrumentation {
+  /** The provider module ref, e.g. `import * as anthropic from '@anthropic-ai/sdk'`. */
+  module: unknown;
+  /** The instrumentation class, e.g. `AnthropicInstrumentation`. */
+  instrumentation: unknown;
+}
+
 export interface ObserveOptions {
   /** Span name. Defaults to fn.name, then 'anonymous'. */
   name?: string;
@@ -78,6 +90,10 @@ export interface InitializeOptions {
    * - undefined → auto-instrument all supported modules (CJS only, RITM hooks)
    * - {}        → disable all auto-instrumentation
    * - { openAI: OpenAI } → instrument only the provided modules
+   * - { anthropic: { module, instrumentation } } → same, with the instrumentation class passed
+   *   in instead of loaded by name. Required on Cloudflare Workers, where typeSafe is not
+   *   supported. See
+   *   {@link OpenInferenceInstrumentation}.
    *
    * LangChain note: pass `import * as lcCallbackManager from '@langchain/core/callbacks/manager'`
    * as the `langchain` value — NOT the LangChain class itself.
