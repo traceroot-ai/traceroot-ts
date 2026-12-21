@@ -1,8 +1,10 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   TraceRoot,
   _resetForTesting,
@@ -569,5 +571,69 @@ describe('TraceRoot.isTracingActive()', () => {
     await TraceRoot.shutdown();
     TraceRoot.initialize({ apiKey: 'test-key-2', disableBatch: true });
     assert.equal(TraceRoot.isTracingActive(), true);
+  });
+});
+
+describe('TraceRoot.initialize() rollback on Cloudflare Workers', () => {
+  // workerd does not implement AsyncLocalStorage.disable(), which the rollback reaches
+  // through context.disable(). Run in a subprocess so the stubs cannot leak.
+  it('rethrows the original error when rollback cannot disable AsyncLocalStorage', () => {
+    const tsxLoader = pathToFileURL(
+      path.join(process.cwd(), 'node_modules', 'tsx', 'dist', 'loader.mjs'),
+    ).href;
+    const script = `
+      const Module = require('node:module');
+      const orig = Module._load;
+      Module._load = function(request, ...rest) {
+        if (request === '@arizeai/openinference-instrumentation-openai')
+          throw new Error('MODULE_NOT_FOUND');
+        return orig.apply(this, [request, ...rest]);
+      };
+      const { AsyncLocalStorage } = require('node:async_hooks');
+      AsyncLocalStorage.prototype.disable = () => {
+        throw new Error('asyncLocalStorage.disable() is not implemented');
+      };
+      const { TraceRoot } = require('./src/traceroot.ts');
+      try {
+        TraceRoot.initialize({ apiKey: 'k', disableBatch: true, instrumentModules: { openAI: {} } });
+        console.log('SHOULD_HAVE_THROWN');
+      } catch (e) {
+        console.log('THREW:' + e.message);
+      }
+      TraceRoot.initialize({ apiKey: 'k', disableBatch: true });
+      console.log('SECOND:' + TraceRoot.isInitialized() + ':' + TraceRoot.isTracingActive());
+    `;
+    const result = spawnSync(process.execPath, ['--import', tsxLoader, '-e', script], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /THREW:\[traceroot\] Failed to load/);
+    assert.doesNotMatch(result.stdout, /not implemented/);
+    assert.match(result.stdout, /SECOND:true:true/);
+  });
+
+  it('shutdown() resolves when AsyncLocalStorage.disable() is not implemented', () => {
+    const tsxLoader = pathToFileURL(
+      path.join(process.cwd(), 'node_modules', 'tsx', 'dist', 'loader.mjs'),
+    ).href;
+    const script = `
+      const { AsyncLocalStorage } = require('node:async_hooks');
+      AsyncLocalStorage.prototype.disable = () => {
+        throw new Error('asyncLocalStorage.disable() is not implemented');
+      };
+      const { TraceRoot } = require('./src/traceroot.ts');
+      TraceRoot.initialize({ apiKey: 'k', disableBatch: true });
+      TraceRoot.shutdown().then(
+        () => console.log('SHUTDOWN:ok:' + TraceRoot.isInitialized()),
+        (e) => console.log('SHUTDOWN:threw:' + e.message),
+      );
+    `;
+    const result = spawnSync(process.execPath, ['--import', tsxLoader, '-e', script], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /SHUTDOWN:ok:false/);
   });
 });

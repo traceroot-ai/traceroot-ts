@@ -48,7 +48,9 @@ export function __setInstrumentedProvidersForTest(providers: string[]): void {
 // resolve, even though only the configured provider ever loads. A require obtained from
 // createRequire is opaque to bundlers, so these stay runtime requires, while the names stay
 // literal so static analysis can see the full set of loadable modules.
-const requireOptional = createRequire(__filename);
+// Resolved per call, not at module load: an ES module bundle (Cloudflare Workers) has no
+// __filename, and only a configured instrumentation needs it.
+const requireOptional = (id: string): Record<string, unknown> => createRequire(__filename)(id);
 
 const OPENINFERENCE_LOADERS: Record<string, () => Record<string, unknown>> = {
   '@arizeai/openinference-instrumentation-openai': () =>
