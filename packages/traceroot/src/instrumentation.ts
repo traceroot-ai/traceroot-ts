@@ -20,6 +20,7 @@ const OPENINFERENCE_PACKAGES = {
   langchain: ['@arizeai/openinference-instrumentation-langchain', 'LangChainInstrumentation'],
   bedrock: ['@arizeai/openinference-instrumentation-bedrock', 'BedrockInstrumentation'],
   typeSafe: ['@arizeai/openinference-instrumentation-typesafe', 'TypeSafeInstrumentation'],
+  mcp: ['@arizeai/openinference-instrumentation-mcp', 'MCPInstrumentation'],
 } as const;
 
 // Provider keys (from OPENINFERENCE_PACKAGES) whose OpenInference instrumentation is actually
@@ -61,6 +62,8 @@ const OPENINFERENCE_LOADERS: Record<string, () => Record<string, unknown>> = {
     requireOptional('@arizeai/openinference-instrumentation-bedrock'),
   '@arizeai/openinference-instrumentation-typesafe': () =>
     requireOptional('@arizeai/openinference-instrumentation-typesafe'),
+  '@arizeai/openinference-instrumentation-mcp': () =>
+    requireOptional('@arizeai/openinference-instrumentation-mcp'),
 };
 
 function loadInstrumentation(pkg: string, exportName: string): InstrumentationCtor | null {

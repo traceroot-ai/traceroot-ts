@@ -68,6 +68,25 @@ export interface ObserveOptions {
   projectId?: string;
 }
 
+/**
+ * Transport modules passed to `instrumentModules.mcp` for OpenInference MCP
+ * context propagation (`@arizeai/openinference-instrumentation-mcp`).
+ */
+export interface McpInstrumentationModules {
+  /** `import * as clientSSEModule from '@modelcontextprotocol/sdk/client/sse.js'`. */
+  clientSSEModule?: unknown;
+  /** `import * as serverSSEModule from '@modelcontextprotocol/sdk/server/sse.js'`. */
+  serverSSEModule?: unknown;
+  /** `import * as clientStdioModule from '@modelcontextprotocol/sdk/client/stdio.js'`. */
+  clientStdioModule?: unknown;
+  /** `import * as serverStdioModule from '@modelcontextprotocol/sdk/server/stdio.js'`. */
+  serverStdioModule?: unknown;
+  /** `import * as clientStreamableHTTPModule from '@modelcontextprotocol/sdk/client/streamableHttp.js'`. */
+  clientStreamableHTTPModule?: unknown;
+  /** `import * as serverStreamableHTTPModule from '@modelcontextprotocol/sdk/server/streamableHttp.js'`. */
+  serverStreamableHTTPModule?: unknown;
+}
+
 export interface InitializeOptions {
   /** API key for traceroot. Falls back to TRACEROOT_API_KEY env var. */
   apiKey?: string;
@@ -89,6 +108,11 @@ export interface InitializeOptions {
     claudeAgentSDK?: unknown;
     bedrock?: unknown;
     typeSafe?: unknown;
+    /**
+     * `@modelcontextprotocol/sdk` transport modules for client -> server trace
+     * context propagation via `@arizeai/openinference-instrumentation-mcp`.
+     */
+    mcp?: McpInstrumentationModules;
     /**
      * @openai/agents module ref. Pass `import * as agents from '@openai/agents'`.
      *
