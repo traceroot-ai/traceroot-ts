@@ -2,7 +2,7 @@
 import { context, Context, Span as OtelSpan, SpanStatusCode, trace } from '@opentelemetry/api';
 import { OUTPUT_VALUE } from '@arizeai/openinference-semantic-conventions';
 import { applyCommonAttributes, trySerialize } from './attributes';
-import { _isGlobalAutoInitSuppressed, _isTracingOffOnPurpose } from './spans';
+import { _getSdkTracer, _isGlobalAutoInitSuppressed, _isTracingOffOnPurpose } from './spans';
 import { ObserveOptions } from './types';
 import {
   assertValidTraceId,
@@ -13,8 +13,6 @@ import {
 } from './trace-id';
 import { assertValidProjectId, contextWithProjectId, shouldAttachProjectId } from './project-id';
 
-// Cached once after the first call; the tracer name never changes.
-let _tracer: ReturnType<typeof trace.getTracer> | undefined;
 let _hasWarnedUninit = false;
 
 const AsyncGeneratorFunction = Object.getPrototypeOf(async function* () {})
@@ -75,7 +73,6 @@ export function observe<A extends unknown[], T>(
   const name = options.name ?? (fn.name || 'anonymous');
   if (options.traceId !== undefined) assertValidTraceId(options.traceId);
   if (options.projectId !== undefined) assertValidProjectId(options.projectId);
-  _tracer ??= trace.getTracer('traceroot-ts');
 
   if (isAsyncGeneratorFunction(fn)) {
     return _observeAsyncGenerator(name, options, fn as (...args: A) => AsyncGenerator<T>, args);
@@ -95,8 +92,8 @@ async function _observeRegular<A extends unknown[], T>(
     const { TraceRoot } = await import('./traceroot');
     TraceRoot._autoInitialize();
   }
-  _tracer ??= trace.getTracer('traceroot-ts');
-  const tracer = _tracer;
+  const tracer = _getSdkTracer();
+  if (!tracer) return fn(...args);
   const forcedId = options.traceId;
   // `undefined` when absent OR gated off (public mode) — a plain const so the
   // narrowing survives into the closure below.
@@ -184,8 +181,11 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
     const { TraceRoot } = await import('./traceroot');
     TraceRoot._autoInitialize();
   }
-  _tracer ??= trace.getTracer('traceroot-ts');
-  const tracer = _tracer;
+  const tracer = _getSdkTracer();
+  if (!tracer) {
+    yield* fn(...args);
+    return;
+  }
   const forcedId = options.traceId;
   const attachedProjectId =
     options.projectId !== undefined && shouldAttachProjectId(options.projectId)
@@ -250,6 +250,5 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
 
 /** @internal — reset module state between tests */
 export function _resetObserveState(): void {
-  _tracer = undefined;
   _hasWarnedUninit = false;
 }

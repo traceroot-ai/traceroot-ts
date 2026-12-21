@@ -5,6 +5,9 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { gunzipSync } from 'node:zlib';
+import { context, propagation, trace } from '@opentelemetry/api';
+import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 
 import { TraceRoot, _resetForTesting } from '../src/traceroot';
 import { __setInstrumentedProvidersForTest } from '../src/instrumentation';
@@ -210,6 +213,85 @@ describe('after initialize({ enabled: false })', () => {
     exportedBodies.length = 0;
     await assertExports();
   });
+});
+
+describe('explicit opt-out with an application-owned provider', () => {
+  for (const order of ['before', 'after'] as const) {
+    it(`keeps SDK spans off when the application registers its provider ${order} opt-out`, async () => {
+      const exporter = new InMemorySpanExporter();
+      const provider = new NodeTracerProvider();
+      provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+      try {
+        if (order === 'before') provider.register();
+        TraceRoot.initialize({ enabled: false });
+        if (order === 'after') provider.register();
+
+        for (const { run } of tracedCalls) await run();
+        await assertNotStarted();
+        assert.equal(exporter.getFinishedSpans().length, 0);
+
+        // With no TraceRoot provider to release, shutdown preserves the application's globals.
+        await TraceRoot.shutdown();
+        const appTracer = trace.getTracer('app');
+        await appTracer.startActiveSpan('parent', async (parent) => {
+          try {
+            const result = await observe({ name: 'disabled' }, async () => {
+              assert.equal(trace.getActiveSpan(), parent);
+              await Promise.resolve();
+              assert.equal(trace.getActiveSpan(), parent);
+              trace.getActiveSpan()?.addEvent('host-callback');
+              const carrier: Record<string, string> = {};
+              propagation.inject(context.active(), carrier);
+              assert.ok(carrier.traceparent?.includes(parent.spanContext().traceId));
+              appTracer.startSpan('child').end();
+              return 42;
+            });
+            assert.equal(result, 42);
+            const values = [];
+            for await (const value of observe({ name: 'generator' }, async function* () {
+              await Promise.resolve();
+              assert.equal(trace.getActiveSpan(), parent);
+              yield 7;
+            }))
+              values.push(value);
+            assert.deepEqual(values, [7]);
+
+            const create = async () => ({
+              choices: [{ message: { content: '1' } }],
+              usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+            });
+            _setJudgeProviderImport(async () => ({
+              default: class {
+                chat = { completions: { create } };
+              },
+            }));
+            const judge = llmJudge({ name: 'j', model: 'gpt-test', rubric: 'grade' });
+            const ctx = { input: 0, output: 0, expected: null } as unknown as ScorerContext;
+            assert.equal(((await judge(ctx)) as { value: number }).value, 1);
+            // A caller-supplied tracer is an explicit choice independent of the SDK default.
+            startSpan({ name: 'explicit' }, appTracer).end();
+          } finally {
+            parent.end();
+          }
+        });
+        const spans = exporter.getFinishedSpans();
+        assert.deepEqual(
+          spans.map((s) => s.name),
+          ['child', 'explicit', 'parent'],
+        );
+        const parent = spans[2]!;
+        assert.equal(spans[0]!.parentSpanId, parent.spanContext().spanId);
+        assert.deepEqual(
+          parent.events.map((event) => event.name),
+          ['host-callback'],
+        );
+        assert.equal(parent.attributes['llm.token_count.total'], undefined);
+        await assertNotStarted();
+      } finally {
+        await provider.shutdown();
+      }
+    });
+  }
 });
 
 describe('initialize({ enabled: false }) on a started SDK', () => {

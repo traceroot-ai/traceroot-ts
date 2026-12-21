@@ -2,6 +2,7 @@
 import {
   context,
   Context,
+  ProxyTracerProvider,
   trace,
   SpanStatusCode,
   Span as OtelSpan,
@@ -82,7 +83,14 @@ export function wrapSpan(otel: OtelSpan): Span {
   return new TracerootSpan(otel);
 }
 
-let _tracer: ReturnType<typeof trace.getTracer> | undefined;
+// This provider never gets a delegate. Its spans do not reach an application-owned exporter.
+export const _nonRecordingTracer = new ProxyTracerProvider().getTracer('traceroot-ts');
+
+/** @internal Select the tracer for SDK-owned spans at the time the call starts. */
+export function _getSdkTracer(): Tracer | undefined {
+  return TraceRoot._isTurnedOff() ? undefined : trace.getTracer('traceroot-ts');
+}
+
 let _hasWarnedUninit = false;
 
 // While > 0, startSpan()/observe() must NOT lazily initialize the global exporting
@@ -125,8 +133,7 @@ export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): S
     if (process.env['TRACEROOT_API_KEY'] && !_isGlobalAutoInitSuppressed()) {
       TraceRoot._autoInitialize();
     }
-    _tracer ??= trace.getTracer('traceroot-ts');
-    tracer = _tracer;
+    tracer = _getSdkTracer() ?? _nonRecordingTracer;
   }
 
   if (options.traceId !== undefined && options.parent !== undefined) {
@@ -207,6 +214,5 @@ export function usingSpan<T>(span: Span, fn: () => T): T {
 
 /** @internal test reset */
 export function _resetSpansState(): void {
-  _tracer = undefined;
   _hasWarnedUninit = false;
 }

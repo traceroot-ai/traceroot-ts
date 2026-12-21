@@ -389,9 +389,9 @@ export class TraceRoot {
     });
   }
 
-  /** @internal Whether the caller turned tracing off with initialize({ enabled: false }). */
+  /** @internal Whether an explicit opt-out applies to new spans. A running SDK stays active until shutdown. */
   static _isTurnedOff(): boolean {
-    return _autoInitDisabled;
+    return _autoInitDisabled && !_isInitialized;
   }
 
   /** @internal Start the SDK for a traced call, unless the caller turned tracing off with
@@ -416,8 +416,10 @@ export class TraceRoot {
   }
 
   static async shutdown(): Promise<void> {
+    // Before startup, any global OTel registrations belong to the application.
+    if (!_provider) return;
     try {
-      await _provider?.shutdown();
+      await _provider.shutdown();
     } finally {
       // Reset even when shutdown() rejects (e.g. a flush failure) — otherwise
       // the SDK is left claiming to be initialized with internal mode still on.
