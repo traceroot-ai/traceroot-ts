@@ -496,7 +496,7 @@ export class PlatformTransport implements EvalTransport {
   retryAttempts = RETRY_ATTEMPTS;
   retryBaseDelayMs = RETRY_BASE_DELAY_MS;
   private readonly candidateVersion: string;
-  private readonly environment: string;
+  readonly environment: string;
   private readonly datasetVersionId: string | null;
   private readonly clientRunId: string | null;
   private readonly apiKey: string;

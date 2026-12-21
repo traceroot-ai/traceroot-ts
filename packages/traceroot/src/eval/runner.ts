@@ -459,6 +459,8 @@ export function writeArtifacts(
     run_id: result.runId,
     created_at: o.createdAt ?? nowIso(),
     evaluation_name: result.name,
+    evaluation_key: result.evaluationKey,
+    environment: result.environment,
     status: o.status,
     candidate_version: o.candidateVersion,
     run_mode: o.runMode,
@@ -650,6 +652,8 @@ async function runOne(
         localRunId: ce?.localRunId,
         runId: ce?.runId,
         uploadState: ce?.uploadState,
+        evaluationKey: ce?.evaluationKey,
+        environment: ce?.environment,
       });
     } else {
       throw err;
@@ -703,7 +707,13 @@ function partialResult(
   evaluation: Evaluation,
   collected: EvalItemResult[],
   candidateVersion: string | null,
-  run?: { localRunId?: string; runId?: string | null; uploadState?: UploadState },
+  run?: {
+    localRunId?: string;
+    runId?: string | null;
+    uploadState?: UploadState;
+    evaluationKey?: string | null;
+    environment?: string;
+  },
 ): EvalRunResult {
   const data = evaluation.dataset;
   let datasetId = 'ds_inline';
@@ -736,6 +746,8 @@ function partialResult(
     {
       localRunId: run?.localRunId ?? newRunId(),
       runId: run?.runId ?? null,
+      evaluationKey: run?.evaluationKey,
+      environment: run?.environment,
       candidateVersion,
       dataset,
     },

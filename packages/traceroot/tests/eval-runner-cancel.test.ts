@@ -31,7 +31,7 @@ async function task(input: { id: string }) {
   return input.id;
 }
 function scored() { return 1; }
-export const stall = new Evaluation({ name: 'stall', dataset: data, task, scorers: [scored], maxConcurrency: 4 });
+export const stall = new Evaluation({ name: 'stall', dataset: data, task, scorers: [scored], maxConcurrency: 4, evaluationKey: 'stall-ci', environment: 'staging' });
 `;
 
 // Every case completes at once; TraceRoot is slow to acknowledge 'slow' (see fakeTraceRoot).
@@ -271,6 +271,8 @@ describe('Ctrl+C while a case is stalled', () => {
           'the stalled case was reported as completed',
         );
         assert.equal(run.status, 'incomplete');
+        assert.equal(run.evaluation_key, 'stall-ci');
+        assert.equal(run.environment, 'staging');
         assert.equal(run.is_final, false);
         assert.deepEqual(runIds, ['a', 'b', 'c']);
         assert.deepEqual(caseIds, ['a', 'b', 'c']);
