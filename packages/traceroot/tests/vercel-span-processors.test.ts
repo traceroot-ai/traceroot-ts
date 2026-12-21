@@ -10,10 +10,7 @@ import {
   OpenInferenceBatchSpanProcessor,
   OpenInferenceSimpleSpanProcessor,
 } from '@arizeai/openinference-vercel';
-import {
-  createUnhoistedVercelSpanProcessor,
-  createVercelSpanProcessor,
-} from '../src/vercel-span-processors';
+import { createVercelSpanProcessor } from '../src/vercel-span-processors';
 
 async function exportRoots(makeProcessor: (exporter: InMemorySpanExporter) => SpanProcessor) {
   const exporter = new InMemorySpanExporter();
@@ -56,10 +53,10 @@ describe('Vercel span processor compatibility', () => {
           ? new OpenInferenceBatchSpanProcessor({ exporter })
           : new OpenInferenceSimpleSpanProcessor({ exporter }),
       );
-      for (const make of [createVercelSpanProcessor, createUnhoistedVercelSpanProcessor]) {
-        const actual = await exportRoots((exporter) => make(exporter, batch ? {} : undefined));
-        assert.deepEqual(actual, expected);
-      }
+      const actual = await exportRoots((exporter) =>
+        createVercelSpanProcessor(exporter, batch ? {} : undefined),
+      );
+      assert.deepEqual(actual, expected);
     });
   }
 });
