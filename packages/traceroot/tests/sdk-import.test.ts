@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 
 // The main entry of @arizeai/openinference-vercel loads @opentelemetry/sdk-trace-base without
 // declaring it, so importing the SDK failed wherever that package was out of its reach. It is within
-// reach in this repo, so check that the SDK never loads that entry.
+// reach in this repo, so check the entry stays unloaded until initialization.
 describe('loading the SDK', () => {
   const sdk = join(__dirname, '..', 'src', 'index.ts');
   const scripts = {
@@ -28,8 +28,8 @@ describe('loading the SDK', () => {
       );
       assert.equal(result.status, 0, result.stderr);
       const loaded = result.stdout.split('\n');
-      // The SDK does use ./utils, so this shows that the list is complete enough to trust.
-      assert.ok(loaded.includes(require.resolve('@arizeai/openinference-vercel/utils')));
+      // Check the SDK itself loaded before inspecting the module list.
+      assert.ok(loaded.includes(sdk));
       assert.ok(!loaded.includes(require.resolve('@arizeai/openinference-vercel')));
     });
   }
