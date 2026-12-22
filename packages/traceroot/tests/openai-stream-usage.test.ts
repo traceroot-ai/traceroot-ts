@@ -3,17 +3,17 @@
 // streamed completion carries the token counts its final usage chunk reports, and a stream that is
 // dropped or aborted midway still ends its span without bringing the process down.
 
-import { describe, it, before, after, beforeEach } from 'node:test';
+import { describe, it, before, after, beforeEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { SpanStatusCode, context, trace } from '@opentelemetry/api';
+import { SpanStatusCode, context } from '@opentelemetry/api';
 import { ExportResultCode, suppressTracing, type ExportResult } from '@opentelemetry/core';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import * as openai from 'openai';
 
 import { TraceRoot, _resetForTesting } from '../src/traceroot';
-import { TraceRootSpanProcessor } from '../src/processor';
 
 const USAGE = { prompt_tokens: 11, completion_tokens: 3, total_tokens: 14 };
 
@@ -73,6 +73,15 @@ before(async () => {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const port = (server.address() as AddressInfo).port;
 
+  // Record spans at the export boundary after they pass through the SDK's processor chain.
+  mock.method(
+    OTLPTraceExporter.prototype,
+    'export',
+    (spans: ReadableSpan[], done: (r: ExportResult) => void) => {
+      exported.push(...spans);
+      done({ code: ExportResultCode.SUCCESS });
+    },
+  );
   _resetForTesting();
   TraceRoot.initialize({
     apiKey: 'test-key',
@@ -80,20 +89,6 @@ before(async () => {
     disableBatch: true,
     instrumentModules: { openAI: openai },
   });
-  // Swap the OTLP exporter's send for a recorder: spans travel the whole processor chain and
-  // arrive at the exporter exactly as they would be sent, but nothing leaves the process.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const gp = trace.getTracerProvider() as any;
-  const delegate = typeof gp.getDelegate === 'function' ? gp.getDelegate() : gp;
-  const proc = (delegate._activeSpanProcessor._spanProcessors as unknown[]).find(
-    (p) => p instanceof TraceRootSpanProcessor,
-  );
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const exporter = (proc as any).inner._exporter;
-  exporter.export = (spans: ReadableSpan[], done: (r: ExportResult) => void) => {
-    exported.push(...spans);
-    done({ code: ExportResultCode.SUCCESS });
-  };
 
   client = new openai.OpenAI({
     apiKey: 'sk-test',
@@ -104,6 +99,7 @@ before(async () => {
 
 after(async () => {
   await TraceRoot.shutdown();
+  mock.restoreAll();
   server.closeAllConnections();
   await new Promise((r) => server.close(r));
 });

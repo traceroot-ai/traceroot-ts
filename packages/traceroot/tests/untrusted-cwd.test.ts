@@ -34,6 +34,8 @@ describe('started from an untrusted folder', () => {
       const env = Object.fromEntries(
         Object.entries(process.env).filter(([key]) => !/^(TRACEROOT_|OTEL_|NODE_PATH)/.test(key)),
       );
+      // The fixture represents an installed command-line tool. Its own module graph stays
+      // outside the working directory, as it does when the user runs that tool in a project.
       const result = spawnSync(
         process.execPath,
         [
