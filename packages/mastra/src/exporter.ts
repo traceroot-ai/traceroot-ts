@@ -67,6 +67,8 @@ const GEN_AI_ATTRIBUTES = {
   USAGE_OUTPUT_TOKENS: 'gen_ai.usage.output_tokens',
   CACHE_WRITE_INPUT_TOKENS: 'gen_ai.usage.cache_creation_input_tokens',
   CACHE_READ_INPUT_TOKENS: 'gen_ai.usage.cache_read_input_tokens',
+  CACHE_WRITE_1H_INPUT_TOKENS: 'gen_ai.usage.cache_creation.ephemeral_1h_input_tokens',
+  REASONING_OUTPUT_TOKENS: 'gen_ai.usage.reasoning.output_tokens',
 } as const;
 
 type TraceState = {
@@ -537,6 +539,12 @@ function buildUsageAttributes(usage?: UsageStats): Attributes {
   }
   if (usage.inputDetails?.cacheRead !== undefined) {
     out[GEN_AI_ATTRIBUTES.CACHE_READ_INPUT_TOKENS] = usage.inputDetails.cacheRead;
+  }
+  if (usage.inputDetails?.cacheWrite1h !== undefined) {
+    out[GEN_AI_ATTRIBUTES.CACHE_WRITE_1H_INPUT_TOKENS] = usage.inputDetails.cacheWrite1h;
+  }
+  if (usage.outputDetails?.reasoning !== undefined) {
+    out[GEN_AI_ATTRIBUTES.REASONING_OUTPUT_TOKENS] = usage.outputDetails.reasoning;
   }
   return out;
 }

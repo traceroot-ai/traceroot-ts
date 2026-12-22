@@ -519,6 +519,62 @@ describe('Mastra span tree (AGENT_RUN → MODEL_GENERATION → MODEL_STEP)', () 
 });
 
 // ---------------------------------------------------------------------------
+// Usage breakdowns on MODEL_GENERATION spans
+// ---------------------------------------------------------------------------
+
+describe('usage breakdowns', () => {
+  async function exportUsage(usage: unknown): Promise<Record<string, unknown>> {
+    const { exporter, capture } = makeRig();
+    const llm = {
+      ...makeSpan({ name: 'llm-call', type: SpanType.MODEL_GENERATION }),
+      attributes: { provider: 'anthropic', model: 'claude-sonnet-4-5', usage },
+    } as unknown as AnyExportedSpan;
+    await runSpan(exporter, llm);
+    const attrs = getAttrs(capture);
+    return Object.fromEntries(
+      Object.entries(attrs).filter(([key]) => key.startsWith('gen_ai.usage.')),
+    );
+  }
+
+  it('forwards 1h cache writes and reasoning tokens without double-counting', async () => {
+    const usage = await exportUsage({
+      inputTokens: 100,
+      outputTokens: 30,
+      inputDetails: { text: 60, cacheWrite: 40, cacheWrite5m: 15, cacheWrite1h: 25 },
+      outputDetails: { text: 18, reasoning: 12 },
+    });
+    assert.deepEqual(usage, {
+      'gen_ai.usage.input_tokens': 100,
+      'gen_ai.usage.output_tokens': 30,
+      'gen_ai.usage.cache_creation_input_tokens': 40,
+      'gen_ai.usage.cache_creation.ephemeral_1h_input_tokens': 25,
+      'gen_ai.usage.reasoning.output_tokens': 12,
+    });
+  });
+
+  it('forwards zero 1h cache writes and reasoning tokens as zero', async () => {
+    const usage = await exportUsage({
+      inputTokens: 100,
+      outputTokens: 30,
+      inputDetails: { cacheWrite: 40, cacheWrite1h: 0 },
+      outputDetails: { reasoning: 0 },
+    });
+    assert.equal(usage['gen_ai.usage.cache_creation.ephemeral_1h_input_tokens'], 0);
+    assert.equal(usage['gen_ai.usage.reasoning.output_tokens'], 0);
+  });
+
+  it('omits the breakdowns when Mastra does not report them', async () => {
+    for (const details of [{}, { inputDetails: {}, outputDetails: {} }]) {
+      const usage = await exportUsage({ inputTokens: 100, outputTokens: 30, ...details });
+      assert.deepEqual(usage, {
+        'gen_ai.usage.input_tokens': 100,
+        'gen_ai.usage.output_tokens': 30,
+      });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 8. Attribute co-existence: path attrs do not overwrite other attrs
 // ---------------------------------------------------------------------------
 
