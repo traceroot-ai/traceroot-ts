@@ -182,10 +182,19 @@ export class SizeLimitedSpanExporter implements SpanExporter {
     const remaining = deadline.at - performance.now();
     if (deadline.expired || remaining <= 0) return Promise.resolve(this.timeout(deadline));
     return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(this.timeout(deadline)), remaining);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(this.timeout(deadline));
+      }, remaining);
       const done = (result: ExportResult) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        resolve(result);
+        // I/O callbacks may run after the monotonic deadline but before the
+        // timer. Treat their outcome as a timeout, never as a retryable 413.
+        resolve(performance.now() >= deadline.at ? this.timeout(deadline) : result);
       };
       try {
         this.inner.export(spans, done);

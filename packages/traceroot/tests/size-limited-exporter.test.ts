@@ -210,6 +210,33 @@ describe('size-limited public span exporter', () => {
     assert.deepEqual(calls, [spans.slice(0, 2), [spans[0]]]);
   });
 
+  it('rejects a response arriving after the deadline before the timer can run', async (t) => {
+    const spans = await makeSpans([2000, 2000]);
+    for (const lateResult of [OK, httpFailure(413)]) {
+      let now = 0;
+      const clock = t.mock.method(performance, 'now', () => now);
+      try {
+        const calls: ReadableSpan[][] = [];
+        const inner: SpanExporter = {
+          export(batch, done) {
+            calls.push(batch);
+            // Model a callback after the monotonic deadline while the event
+            // loop has not yet run the scheduled timeout handler.
+            now = 101;
+            done(lateResult);
+            done(OK);
+          },
+          async shutdown() {},
+        };
+        const result = await send(new SizeLimitedSpanExporter(inner, 1_000_000, 100), spans);
+        assert.equal(result.error?.name, 'TraceRootExportTimeoutError');
+        assert.deepEqual(calls, [spans]);
+      } finally {
+        clock.mock.restore();
+      }
+    }
+  });
+
   it('waits for another export started while forceFlush drains pending work', async () => {
     const spans = await makeSpans([20, 20]);
     const callbacks: ((result: ExportResult) => void)[] = [];
