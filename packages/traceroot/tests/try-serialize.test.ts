@@ -66,6 +66,38 @@ describe('trySerialize', () => {
     }
   });
 
+  it('never exceeds the byte budget when the cut falls inside a multibyte character', () => {
+    // Each emoji is a 4-byte UTF-8 surrogate pair; a non-fatal decode of a slice that
+    // splits one mid-character would insert a U+FFFD replacement (3 bytes), which can
+    // itself push the result past the limit unless the cut backs off to a clean
+    // character boundary first.
+    const text = '😀'.repeat(10_000);
+    for (const limit of [1, 2, 3, 5, 7, 10, 1000, 10_000]) {
+      const result = clampToByteBudget(text, limit);
+      assert.ok(new TextEncoder().encode(result).length <= limit, `limit=${limit}`);
+    }
+  });
+
+  it('aborts a huge flat object early instead of fully serializing it first', () => {
+    const huge: Record<string, string> = {};
+    for (let i = 0; i < 1_000_000; i += 1) {
+      huge[`k${i}`] = 'x';
+    }
+    const result = JSON.parse(trySerialize(huge)!);
+    assert.equal(result.truncated, true);
+  });
+
+  it('aborts deep nesting early instead of fully serializing it first', () => {
+    let nested: Record<string, unknown> = {};
+    const root = nested;
+    for (let i = 0; i < 100_000; i += 1) {
+      nested.n = {};
+      nested = nested.n as Record<string, unknown>;
+    }
+    const result = JSON.parse(trySerialize(root)!);
+    assert.equal(result.truncated, true);
+  });
+
   it('leaves a small value untouched', () => {
     assert.equal(trySerialize({ a: 1 }), '{"a":1}');
   });

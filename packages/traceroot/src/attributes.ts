@@ -37,19 +37,47 @@ export const SPAN_KIND_MAP: Record<SpanType, string> = {
   scorer: 'EVALUATOR',
 };
 
+// A captured function argument, return value, or metadata blob is arbitrary user data
+// with no inherent size limit. Without a ceiling here, a large or deeply nested value
+// makes every call pay for building an oversized OTLP payload that the backend's own
+// ingest cap then silently drops, losing the span's data entirely. 32 KiB keeps a
+// single attribute well under typical collector/backend per-field limits while still
+// showing enough of the value to be useful.
+export const MAX_SPAN_ATTRIBUTE_BYTES = 32 * 1024;
+
+// Raised internally to abort a bounded JSON.stringify walk once its byte budget is
+// spent. Without this, a huge or deeply nested value forces JSON.stringify to visit
+// and encode the complete input before clampToByteBudget ever runs on the result --
+// unbounded CPU and memory for an input with no size limit of its own.
+class SerializationBudgetError extends Error {}
+
+// A cheap, conservative byte-cost estimate, used only to bound a budgeted walk early.
+// Doesn't need to match the final JSON size -- only to be cheap to compute and roughly
+// proportional, so a walk charged against this stops within a bounded number of steps
+// regardless of how large or deep the real input is.
+function approxCost(value: unknown): number {
+  if (typeof value === 'string') return value.length + 2;
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null) return 8;
+  return 16; // objects/arrays/Maps/Sets: their own contents add their own cost as visited
+}
+
 // JSON.stringify has no Map/Set support: a Map has no enumerable own properties
 // (it keeps its entries in an internal slot), and neither does a Set, so each
 // silently serializes as `{}` with no error to catch. Map keys are JS values,
 // not JSON keys, so a non-string key is coerced the same way a plain object's
 // bracket-assigned key would be.
-function replaceMapsAndSets(_key: string, value: unknown): unknown {
-  if (value instanceof Map) {
-    return mapToPlainValue(value);
-  }
-  if (value instanceof Set) {
-    return Array.from(value);
-  }
-  return value;
+function replacer(budget: { remaining: number }): (key: string, value: unknown) => unknown {
+  return (_key, value) => {
+    budget.remaining -= approxCost(value);
+    if (budget.remaining < 0) throw new SerializationBudgetError();
+    if (value instanceof Map) {
+      return mapToPlainValue(value, budget);
+    }
+    if (value instanceof Set) {
+      return Array.from(value);
+    }
+    return value;
+  };
 }
 
 // Coercing every key to a string the way a plain object's bracket assignment would
@@ -57,7 +85,13 @@ function replaceMapsAndSets(_key: string, value: unknown): unknown {
 // string key `'1'`, say): Object.fromEntries would silently keep only the later
 // entry. Detect that collision and fall back to an array of [key, value] pairs,
 // which can't collide, instead of silently dropping an entry.
-function mapToPlainValue(map: Map<unknown, unknown>): unknown {
+//
+// Array.from below materializes the whole Map before the budget can be checked on
+// each entry, so a huge Map's own size is charged against the budget up front too.
+function mapToPlainValue(map: Map<unknown, unknown>, budget: { remaining: number }): unknown {
+  budget.remaining -= map.size * 8;
+  if (budget.remaining < 0) throw new SerializationBudgetError();
+
   const seen = new Set<string>();
   let hasCollision = false;
   for (const key of map.keys()) {
@@ -74,39 +108,48 @@ function mapToPlainValue(map: Map<unknown, unknown>): unknown {
   return Object.fromEntries(Array.from(map, ([k, v]) => [String(k), v]));
 }
 
-// A captured function argument, return value, or metadata blob is arbitrary user data
-// with no inherent size limit. Without a ceiling here, a large or deeply nested value
-// makes every call pay for building an oversized OTLP payload that the backend's own
-// ingest cap then silently drops, losing the span's data entirely. 32 KiB keeps a
-// single attribute well under typical collector/backend per-field limits while still
-// showing enough of the value to be useful.
-export const MAX_SPAN_ATTRIBUTE_BYTES = 32 * 1024;
-
 export function clampToByteBudget(text: string, limit: number): string {
   const encoder = new TextEncoder();
   const encoded = encoder.encode(text);
   if (encoded.length <= limit) return text;
   // Slice UTF-8 bytes (not UTF-16 code units), so a multi-byte (non-ASCII) value can't
-  // push the result past the budget, then decode back, dropping a boundary-split byte
-  // sequence rather than throwing on it. The marker's own bytes come out of the same
+  // push the result past the budget. The marker's own bytes come out of the same
   // budget, so a truncated result never exceeds limit.
   const marker = `... <truncated, ${encoded.length} bytes total>`;
   const markerBytes = encoder.encode(marker);
   if (markerBytes.length >= limit) {
-    return new TextDecoder('utf-8', { fatal: false }).decode(markerBytes.slice(0, limit));
+    return decodeLargestValidPrefix(markerBytes, limit);
   }
-  const preview = new TextDecoder('utf-8', { fatal: false }).decode(
-    encoded.slice(0, limit - markerBytes.length),
-  );
+  const preview = decodeLargestValidPrefix(encoded, limit - markerBytes.length);
   return `${preview}${marker}`;
 }
 
+// Decoding a slice with a non-fatal decoder inserts a U+FFFD replacement character
+// (3 bytes in UTF-8) for a byte sequence split mid-character, which can itself push
+// the re-encoded result past `limit`. Back off byte by byte until the slice decodes
+// as complete, valid UTF-8 on its own, so the result never grows past what was sliced.
+function decodeLargestValidPrefix(bytes: Uint8Array, limit: number): string {
+  const boundedLimit = Math.max(0, limit);
+  for (let end = boundedLimit; end >= 0; end -= 1) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes.slice(0, end));
+    } catch {
+      // Mid-character split at this boundary; try one byte shorter.
+    }
+  }
+  return '';
+}
+
 export function trySerialize(value: unknown): string | undefined {
+  const budget = { remaining: MAX_SPAN_ATTRIBUTE_BYTES * 2 };
   try {
-    const text = JSON.stringify(value, replaceMapsAndSets);
+    const text = JSON.stringify(value, replacer(budget));
     if (text === undefined) return undefined;
     return clampToByteBudget(text, MAX_SPAN_ATTRIBUTE_BYTES);
-  } catch {
+  } catch (err) {
+    if (err instanceof SerializationBudgetError) {
+      return JSON.stringify({ truncated: true, reason: 'value too large to serialize' });
+    }
     return undefined;
   }
 }
