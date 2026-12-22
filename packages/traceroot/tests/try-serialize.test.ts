@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { trySerialize } from '../src/attributes';
+import { trySerialize, clampToByteBudget, MAX_SPAN_ATTRIBUTE_BYTES } from '../src/attributes';
 
 describe('trySerialize', () => {
   it('keeps a Map as its entries instead of dropping them as {}', () => {
@@ -49,5 +49,24 @@ describe('trySerialize', () => {
       [1, 'number-key'],
       ['1', 'string-key'],
     ]);
+  });
+
+  it('clamps an oversized value instead of returning the full payload', () => {
+    const huge = { text: 'x'.repeat(MAX_SPAN_ATTRIBUTE_BYTES * 4) };
+    const result = trySerialize(huge)!;
+    assert.ok(new TextEncoder().encode(result).length <= MAX_SPAN_ATTRIBUTE_BYTES);
+    assert.match(result, /truncated/);
+  });
+
+  it('never exceeds the byte budget regardless of limit size', () => {
+    const text = 'x'.repeat(10_000);
+    for (const limit of [1, 5, 10, 1000, 10_000]) {
+      const result = clampToByteBudget(text, limit);
+      assert.ok(new TextEncoder().encode(result).length <= limit, `limit=${limit}`);
+    }
+  });
+
+  it('leaves a small value untouched', () => {
+    assert.equal(trySerialize({ a: 1 }), '{"a":1}');
   });
 });

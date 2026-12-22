@@ -74,9 +74,38 @@ function mapToPlainValue(map: Map<unknown, unknown>): unknown {
   return Object.fromEntries(Array.from(map, ([k, v]) => [String(k), v]));
 }
 
+// A captured function argument, return value, or metadata blob is arbitrary user data
+// with no inherent size limit. Without a ceiling here, a large or deeply nested value
+// makes every call pay for building an oversized OTLP payload that the backend's own
+// ingest cap then silently drops, losing the span's data entirely. 32 KiB keeps a
+// single attribute well under typical collector/backend per-field limits while still
+// showing enough of the value to be useful.
+export const MAX_SPAN_ATTRIBUTE_BYTES = 32 * 1024;
+
+export function clampToByteBudget(text: string, limit: number): string {
+  const encoder = new TextEncoder();
+  const encoded = encoder.encode(text);
+  if (encoded.length <= limit) return text;
+  // Slice UTF-8 bytes (not UTF-16 code units), so a multi-byte (non-ASCII) value can't
+  // push the result past the budget, then decode back, dropping a boundary-split byte
+  // sequence rather than throwing on it. The marker's own bytes come out of the same
+  // budget, so a truncated result never exceeds limit.
+  const marker = `... <truncated, ${encoded.length} bytes total>`;
+  const markerBytes = encoder.encode(marker);
+  if (markerBytes.length >= limit) {
+    return new TextDecoder('utf-8', { fatal: false }).decode(markerBytes.slice(0, limit));
+  }
+  const preview = new TextDecoder('utf-8', { fatal: false }).decode(
+    encoded.slice(0, limit - markerBytes.length),
+  );
+  return `${preview}${marker}`;
+}
+
 export function trySerialize(value: unknown): string | undefined {
   try {
-    return JSON.stringify(value, replaceMapsAndSets);
+    const text = JSON.stringify(value, replaceMapsAndSets);
+    if (text === undefined) return undefined;
+    return clampToByteBudget(text, MAX_SPAN_ATTRIBUTE_BYTES);
   } catch {
     return undefined;
   }
