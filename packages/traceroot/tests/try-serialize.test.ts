@@ -37,4 +37,17 @@ describe('trySerialize', () => {
     circular.self = circular;
     assert.equal(trySerialize(circular), undefined);
   });
+
+  it('keeps both entries when coerced keys collide, instead of dropping one', () => {
+    // The number key 1 and the string key '1' both stringify to "1" -- coercing
+    // them into the same object property would silently keep only the later value.
+    const map = new Map<unknown, unknown>([
+      [1, 'number-key'],
+      ['1', 'string-key'],
+    ]);
+    assert.deepEqual(JSON.parse(trySerialize(map)!), [
+      [1, 'number-key'],
+      ['1', 'string-key'],
+    ]);
+  });
 });

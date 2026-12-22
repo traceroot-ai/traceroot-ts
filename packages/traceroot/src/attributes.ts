@@ -44,12 +44,34 @@ export const SPAN_KIND_MAP: Record<SpanType, string> = {
 // bracket-assigned key would be.
 function replaceMapsAndSets(_key: string, value: unknown): unknown {
   if (value instanceof Map) {
-    return Object.fromEntries(Array.from(value, ([k, v]) => [String(k), v]));
+    return mapToPlainValue(value);
   }
   if (value instanceof Set) {
     return Array.from(value);
   }
   return value;
+}
+
+// Coercing every key to a string the way a plain object's bracket assignment would
+// is lossy when two distinct keys stringify the same way (the Map key `1` and the
+// string key `'1'`, say): Object.fromEntries would silently keep only the later
+// entry. Detect that collision and fall back to an array of [key, value] pairs,
+// which can't collide, instead of silently dropping an entry.
+function mapToPlainValue(map: Map<unknown, unknown>): unknown {
+  const seen = new Set<string>();
+  let hasCollision = false;
+  for (const key of map.keys()) {
+    const coerced = String(key);
+    if (seen.has(coerced)) {
+      hasCollision = true;
+      break;
+    }
+    seen.add(coerced);
+  }
+  if (hasCollision) {
+    return Array.from(map, ([k, v]) => [k, v]);
+  }
+  return Object.fromEntries(Array.from(map, ([k, v]) => [String(k), v]));
 }
 
 export function trySerialize(value: unknown): string | undefined {
