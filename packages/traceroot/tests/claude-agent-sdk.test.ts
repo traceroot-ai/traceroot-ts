@@ -55,8 +55,7 @@ describe('Claude Agent SDK instrumentation', () => {
 
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
 
@@ -211,18 +210,18 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.ok(webSearch, 'WebSearch missing');
     assert.equal(llmSpans.length, 2);
 
-    assert.equal(query.parentSpanId, rootSpan.spanContext().spanId);
-    assert.equal(agent.parentSpanId, query.spanContext().spanId);
-    assert.equal(subagent.parentSpanId, agent.spanContext().spanId);
+    assert.equal(query.parentSpanContext?.spanId, rootSpan.spanContext().spanId);
+    assert.equal(agent.parentSpanContext?.spanId, query.spanContext().spanId);
+    assert.equal(subagent.parentSpanContext?.spanId, agent.spanContext().spanId);
     const opus = llmSpans.find((s) => s.attributes['llm.model_name'] === 'claude-opus-4-7')!;
     const haiku = llmSpans.find(
       (s) => s.attributes['llm.model_name'] === 'claude-haiku-4-5-20251001',
     )!;
     assert.ok(opus, 'opus LLM span missing');
     assert.ok(haiku, 'haiku LLM span missing');
-    assert.equal(opus.parentSpanId, query.spanContext().spanId);
-    assert.equal(haiku.parentSpanId, subagent.spanContext().spanId);
-    assert.equal(webSearch.parentSpanId, subagent.spanContext().spanId);
+    assert.equal(opus.parentSpanContext?.spanId, query.spanContext().spanId);
+    assert.equal(haiku.parentSpanContext?.spanId, subagent.spanContext().spanId);
+    assert.equal(webSearch.parentSpanContext?.spanId, subagent.spanContext().spanId);
     assert.ok(spanDurationMs(opus) > 0, 'opus LLM span should have inferred duration');
     assert.ok(spanDurationMs(haiku) > 0, 'haiku LLM span should have inferred duration');
     assert.ok(
@@ -386,8 +385,8 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.ok(subagent, 'Subagent missing');
     assert.ok(webSearch, 'WebSearch missing');
     assert.ok(haiku, 'Haiku LLM span missing');
-    assert.equal(webSearch.parentSpanId, subagent.spanContext().spanId);
-    assert.equal(haiku.parentSpanId, subagent.spanContext().spanId);
+    assert.equal(webSearch.parentSpanContext?.spanId, subagent.spanContext().spanId);
+    assert.equal(haiku.parentSpanContext?.spanId, subagent.spanContext().spanId);
   });
 
   it('parents non-delegation tools under the active LLM when assistant usage arrives first', async () => {
@@ -479,7 +478,7 @@ describe('Claude Agent SDK instrumentation', () => {
 
     assert.ok(webSearch, 'WebSearch missing');
     assert.ok(haiku, 'Haiku LLM span missing');
-    assert.equal(webSearch.parentSpanId, haiku.spanContext().spanId);
+    assert.equal(webSearch.parentSpanContext?.spanId, haiku.spanContext().spanId);
   });
 
   it('does not parent later tools under an already-ended LLM span', async () => {
@@ -584,8 +583,8 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.ok(subagent, 'Subagent missing');
     assert.ok(webSearch, 'WebSearch missing');
     assert.ok(haiku, 'Haiku LLM span missing');
-    assert.equal(webSearch.parentSpanId, subagent.spanContext().spanId);
-    assert.notEqual(webSearch.parentSpanId, haiku.spanContext().spanId);
+    assert.equal(webSearch.parentSpanContext?.spanId, subagent.spanContext().spanId);
+    assert.notEqual(webSearch.parentSpanContext?.spanId, haiku.spanContext().spanId);
   });
 
   it('keeps Agent and Bash as task siblings even when an LLM span is active', async () => {
@@ -646,10 +645,10 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.ok(agent, 'Agent missing');
     assert.ok(bash, 'Bash missing');
     assert.ok(llm, 'LLM missing');
-    assert.equal(agent.parentSpanId, query.spanContext().spanId);
-    assert.equal(bash.parentSpanId, query.spanContext().spanId);
-    assert.notEqual(agent.parentSpanId, llm.spanContext().spanId);
-    assert.notEqual(bash.parentSpanId, llm.spanContext().spanId);
+    assert.equal(agent.parentSpanContext?.spanId, query.spanContext().spanId);
+    assert.equal(bash.parentSpanContext?.spanId, query.spanContext().spanId);
+    assert.notEqual(agent.parentSpanContext?.spanId, llm.spanContext().spanId);
+    assert.notEqual(bash.parentSpanContext?.spanId, llm.spanContext().spanId);
   });
 
   it('ends the query span when the wrapped query throws during iterator construction', async () => {

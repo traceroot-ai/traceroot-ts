@@ -106,8 +106,7 @@ beforeEach(() => {
   trace.disable();
   context.disable();
   exporter = new InMemorySpanExporter();
-  const provider = new NodeTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
   provider.register();
 });
 
@@ -126,7 +125,7 @@ describe('instrumentPiAgentCore', () => {
       .sort();
     assert.deepEqual(names, ['Agent.prompt', 'bash: ls', 'm1', 'm1'].sort());
     const root = exporter.getFinishedSpans().find((s) => s.name === 'Agent.prompt')!;
-    assert.equal(root.parentSpanId, undefined);
+    assert.equal(root.parentSpanContext?.spanId, undefined);
   });
 
   it('nests under an active parent span instead of opening a root', async () => {
@@ -138,7 +137,7 @@ describe('instrumentPiAgentCore', () => {
     });
     const agent = exporter.getFinishedSpans().find((s) => s.name === 'Agent.prompt')!;
     const host = exporter.getFinishedSpans().find((s) => s.name === 'host')!;
-    assert.equal(agent.parentSpanId, host.spanContext().spanId);
+    assert.equal(agent.parentSpanContext?.spanId, host.spanContext().spanId);
     assert.equal(agent.spanContext().traceId, host.spanContext().traceId);
   });
 
@@ -154,7 +153,7 @@ describe('instrumentPiAgentCore', () => {
     assert.deepEqual(spans.map((s) => s.name).sort(), ['host', 'bash: ls', 'm1', 'm1'].sort());
     const host = spans.find((s) => s.name === 'host')!;
     for (const llm of spans.filter((s) => s.name === 'm1')) {
-      assert.equal(llm.parentSpanId, host.spanContext().spanId);
+      assert.equal(llm.parentSpanContext?.spanId, host.spanContext().spanId);
     }
     // The host's span is left as the host set it: no status, no output stamped.
     assert.equal(host.status.code, 0 /* UNSET */);
@@ -167,7 +166,7 @@ describe('instrumentPiAgentCore', () => {
     await new Agent().prompt('hi');
     const root = exporter.getFinishedSpans().find((s) => s.name === 'Agent.prompt')!;
     assert.ok(root);
-    assert.equal(root.parentSpanId, undefined);
+    assert.equal(root.parentSpanContext?.spanId, undefined);
   });
 
   it('is idempotent', () => {

@@ -32,9 +32,11 @@ if (mode === 'independent-off' || mode === 'shared-off')
   process.env.OTEL_TRACES_SAMPLER = 'always_off';
 const nativeExporter = mode.startsWith('independent-') ? new InMemorySpanExporter() : undefined;
 const nativeProvider = nativeExporter
-  ? new NodeTracerProvider({ sampler: new AlwaysOnSampler() })
+  ? new NodeTracerProvider({
+      sampler: new AlwaysOnSampler(),
+      spanProcessors: [new SimpleSpanProcessor(nativeExporter)],
+    })
   : undefined;
-if (nativeProvider) nativeProvider.addSpanProcessor(new SimpleSpanProcessor(nativeExporter));
 const fallback = mode.startsWith('fallback') || mode === 'throwing';
 if (fallback) {
   const off = new NodeTracerProvider({ sampler: new AlwaysOffSampler() });
@@ -303,7 +305,7 @@ if (fallback) {
     assert.equal(requests, 2);
     assert.equal(counts.length, 2);
     assert.ok(
-      !captured.some((s) => s.instrumentationLibrary.name === 'com.anthropic.sdk.typescript'),
+      !captured.some((s) => s.instrumentationScope.name === 'com.anthropic.sdk.typescript'),
     );
     for (const span of counts) assert.ok(String(span.attributes['output.value']).includes('598'));
     console.log(JSON.stringify({ requests, spans: counts.length }));
@@ -341,16 +343,17 @@ if (fallback) {
   assert.equal(input, expected ? (mode === 'nested' ? 2512 : 1256) : 0);
   assert.equal(output, expected ? (mode === 'nested' ? 212 : 106) : 0);
   if (mode === 'fallback')
-    for (const span of spans) assert.equal(span.parentSpanId, caller.spanContext().spanId);
+    for (const span of spans)
+      assert.equal(span.parentSpanContext?.spanId, caller.spanContext().spanId);
   if (mode === 'disabled' || mode === 'existing-oi' || mode === 'independent-off')
     assert.ok(
-      spans.every((span) => span.instrumentationLibrary.name === 'com.anthropic.sdk.typescript'),
+      spans.every((span) => span.instrumentationScope.name === 'com.anthropic.sdk.typescript'),
     );
   if (mode === 'independent-on')
     assert.ok(
       spans.every(
         (span) =>
-          span.instrumentationLibrary.name === '@arizeai/openinference-instrumentation-anthropic',
+          span.instrumentationScope.name === '@arizeai/openinference-instrumentation-anthropic',
       ),
     );
   if (mode === 'fallback-owned') assert.ok(spans.every((span) => span.name === 'caller-owned'));
@@ -364,7 +367,7 @@ if (fallback) {
     }
   for (const http of captured.filter((s) => s.name === 'HTTP POST' && expected)) {
     assert.ok(
-      spans.some((s) => s.spanContext().spanId === http.parentSpanId),
+      spans.some((s) => s.spanContext().spanId === http.parentSpanContext?.spanId),
       'HTTP span must remain a child of its usage owner',
     );
   }
@@ -391,7 +394,7 @@ if (fallback) {
       spans: spans.length,
       input,
       output,
-      scopes: spans.map((s) => s.instrumentationLibrary.name),
+      scopes: spans.map((s) => s.instrumentationScope.name),
     }),
   );
   await TraceRoot.shutdown();

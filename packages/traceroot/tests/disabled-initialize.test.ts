@@ -219,8 +219,9 @@ describe('explicit opt-out with an application-owned provider', () => {
   for (const order of ['before', 'after'] as const) {
     it(`keeps SDK spans off when the application registers its provider ${order} opt-out`, async () => {
       const exporter = new InMemorySpanExporter();
-      const provider = new NodeTracerProvider();
-      provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+      const provider = new NodeTracerProvider({
+        spanProcessors: [new SimpleSpanProcessor(exporter)],
+      });
       try {
         if (order === 'before') provider.register();
         TraceRoot.initialize({ enabled: false });
@@ -280,7 +281,7 @@ describe('explicit opt-out with an application-owned provider', () => {
           ['child', 'explicit', 'parent'],
         );
         const parent = spans[2]!;
-        assert.equal(spans[0]!.parentSpanId, parent.spanContext().spanId);
+        assert.equal(spans[0]!.parentSpanContext?.spanId, parent.spanContext().spanId);
         assert.deepEqual(
           parent.events.map((event) => event.name),
           ['host-callback'],
