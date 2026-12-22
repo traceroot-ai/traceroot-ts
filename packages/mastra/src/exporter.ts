@@ -523,6 +523,7 @@ function mapToOISpanKind(type: SpanType): OISpanKind {
 function getOtelSpanKind(type: SpanType): SpanKind {
   switch (type) {
     case SpanType.MODEL_GENERATION:
+    case SpanType.RAG_EMBEDDING:
     case SpanType.MCP_TOOL_CALL:
       return SpanKind.CLIENT;
     default:
