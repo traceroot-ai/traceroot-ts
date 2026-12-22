@@ -102,6 +102,32 @@ describe('observe() when the call is aborted', () => {
     assert.equal(span.attributes[CANCELLED], undefined);
   });
 
+  it('marks an abort whose reason is an AbortError DOMException cancelled', async () => {
+    const controller = new AbortController();
+    controller.abort(new DOMException('user switched tasks', 'AbortError'));
+    await assert.rejects(
+      observe({ name: 'abort_with_reason' }, async () => {
+        controller.signal.throwIfAborted();
+      }),
+    );
+    const span = byName().get('abort_with_reason')!;
+    assert.equal(span.attributes[CANCELLED], true);
+    assert.equal(span.status.code, SpanStatusCode.UNSET);
+  });
+
+  it('records an abort with a custom Error reason as ERROR (documented limitation)', async () => {
+    const controller = new AbortController();
+    controller.abort(new Error('user switched tasks'));
+    await assert.rejects(
+      observe({ name: 'custom_reason' }, async () => {
+        controller.signal.throwIfAborted();
+      }),
+    );
+    const span = byName().get('custom_reason')!;
+    assert.equal(span.status.code, SpanStatusCode.ERROR);
+    assert.equal(span.attributes[CANCELLED], undefined);
+  });
+
   it('marks an aborted async generator cancelled', async () => {
     const controller = new AbortController();
     async function* stream() {
