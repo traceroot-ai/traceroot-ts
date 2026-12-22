@@ -849,6 +849,13 @@ describe('engine: local runs', () => {
     assert.deepEqual(fetchCalls, []);
   });
 
+  it('shutdown() releases the capture provider when tracing never started', async () => {
+    armLocalCapture();
+    assert.equal(TraceRoot._startUsageCapture(true), true, 'capturing');
+    await TraceRoot.shutdown();
+    assert.equal(TraceRoot._usageCapturable(true), false, 'released');
+  });
+
   it('is null when the eval module opts out with enabled: false', async () => {
     process.env['TRACEROOT_ENABLED'] = 'false';
     TraceRoot._armUsageCapture();
