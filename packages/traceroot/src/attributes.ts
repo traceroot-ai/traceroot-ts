@@ -37,9 +37,24 @@ export const SPAN_KIND_MAP: Record<SpanType, string> = {
   scorer: 'EVALUATOR',
 };
 
+// JSON.stringify has no Map/Set support: a Map has no enumerable own properties
+// (it keeps its entries in an internal slot), and neither does a Set, so each
+// silently serializes as `{}` with no error to catch. Map keys are JS values,
+// not JSON keys, so a non-string key is coerced the same way a plain object's
+// bracket-assigned key would be.
+function replaceMapsAndSets(_key: string, value: unknown): unknown {
+  if (value instanceof Map) {
+    return Object.fromEntries(Array.from(value, ([k, v]) => [String(k), v]));
+  }
+  if (value instanceof Set) {
+    return Array.from(value);
+  }
+  return value;
+}
+
 export function trySerialize(value: unknown): string | undefined {
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value, replaceMapsAndSets);
   } catch {
     return undefined;
   }
