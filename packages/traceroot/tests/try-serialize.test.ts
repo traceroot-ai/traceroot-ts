@@ -88,9 +88,13 @@ describe('trySerialize', () => {
   });
 
   it('aborts deep nesting early instead of fully serializing it first', () => {
+    // A filler scalar at each level spends the serialization budget well before
+    // 100,000 levels reaches JSON.stringify's own native recursion limit -- without
+    // it, a RangeError would fire first and this would stop testing the budget path.
     let nested: Record<string, unknown> = {};
     const root = nested;
     for (let i = 0; i < 100_000; i += 1) {
+      nested.filler = 'x';
       nested.n = {};
       nested = nested.n as Record<string, unknown>;
     }
@@ -100,5 +104,18 @@ describe('trySerialize', () => {
 
   it('leaves a small value untouched', () => {
     assert.equal(trySerialize({ a: 1 }), '{"a":1}');
+  });
+
+  it('does not spend budget on properties JSON.stringify omits entirely', () => {
+    // undefined, function, and symbol property values are dropped from the output
+    // by JSON.stringify itself -- charging them the generic object cost would spend
+    // budget on output that was never produced, truncating a value that fits.
+    const value: Record<string, unknown> = { kept: 'small' };
+    for (let i = 0; i < 10_000; i += 1) {
+      value[`fn${i}`] = () => {};
+      value[`undef${i}`] = undefined;
+      value[`sym${i}`] = Symbol(`s${i}`);
+    }
+    assert.equal(trySerialize(value), '{"kept":"small"}');
   });
 });

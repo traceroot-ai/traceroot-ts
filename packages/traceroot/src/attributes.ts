@@ -55,9 +55,18 @@ class SerializationBudgetError extends Error {}
 // Doesn't need to match the final JSON size -- only to be cheap to compute and roughly
 // proportional, so a walk charged against this stops within a bounded number of steps
 // regardless of how large or deep the real input is.
+//
+// undefined, functions, and symbols cost nothing: JSON.stringify omits an object
+// property with one of these values entirely rather than emitting anything for it.
+// Charging them the generic object/array cost would spend budget on output that was
+// never actually produced, truncating a value that would have fit once those
+// members are correctly excluded.
 function approxCost(value: unknown): number {
   if (typeof value === 'string') return value.length + 2;
   if (typeof value === 'number' || typeof value === 'boolean' || value === null) return 8;
+  if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol') {
+    return 0;
+  }
   return 16; // objects/arrays/Maps/Sets: their own contents add their own cost as visited
 }
 
@@ -140,6 +149,11 @@ function decodeLargestValidPrefix(bytes: Uint8Array, limit: number): string {
   return '';
 }
 
+const TRUNCATED_PLACEHOLDER = JSON.stringify({
+  truncated: true,
+  reason: 'value too large to serialize',
+});
+
 export function trySerialize(value: unknown): string | undefined {
   const budget = { remaining: MAX_SPAN_ATTRIBUTE_BYTES * 2 };
   try {
@@ -148,7 +162,13 @@ export function trySerialize(value: unknown): string | undefined {
     return clampToByteBudget(text, MAX_SPAN_ATTRIBUTE_BYTES);
   } catch (err) {
     if (err instanceof SerializationBudgetError) {
-      return JSON.stringify({ truncated: true, reason: 'value too large to serialize' });
+      return TRUNCATED_PLACEHOLDER;
+    }
+    // A value nested deep enough can exceed JSON.stringify's own native recursion
+    // limit (a RangeError) before the budget above ever gets the chance to trip --
+    // report it the same way as a budget overrun rather than silently dropping it.
+    if (err instanceof RangeError) {
+      return TRUNCATED_PLACEHOLDER;
     }
     return undefined;
   }
