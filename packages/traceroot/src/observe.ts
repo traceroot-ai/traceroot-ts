@@ -224,12 +224,18 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
   // Carry the project id into the children's context too — the generator's span
   // context is rebuilt from context.active(), which does not include the value
   // the root was started under.
-  const spanCtx = trace.setSpan(withProjectId(context.active()), span);
+  //
+  // context.active() is read fresh on every resume, not once before the loop:
+  // control leaves this frame at `yield value`, so a context change the caller
+  // makes between two items — different baggage, a different current span —
+  // must still reach the generator body on its next resume, the way it would
+  // for a plain function whose caller changed context around each call.
   const innerGen = fn(...args);
 
   const collected: T[] = [];
   try {
     while (true) {
+      const spanCtx = trace.setSpan(withProjectId(context.active()), span);
       const { value, done } = await context.with(spanCtx, () => innerGen.next());
       if (done) break;
       collected.push(value as T);

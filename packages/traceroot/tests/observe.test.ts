@@ -306,6 +306,31 @@ describe('observe()', () => {
     assert.equal(child.parentSpanId, parent.spanContext().spanId);
   });
 
+  it('async generator body sees baggage the caller sets between two yields', async () => {
+    // A span's own identity can't tell a context captured once (before the loop
+    // started) from one read fresh on every resume -- trace.setSpan always
+    // overrides the current span either way. Baggage can: the generator wrapper
+    // never touches it, so it only shows up in the body if the context it is
+    // layered onto is re-read at resume time rather than cached from before the
+    // first .next() call.
+    const seen: Array<string | undefined> = [];
+    async function* stream() {
+      seen.push(propagation.getBaggage(context.active())?.getEntry('k')?.value);
+      yield 'a';
+      seen.push(propagation.getBaggage(context.active())?.getEntry('k')?.value);
+      yield 'b';
+    }
+
+    const gen = observe({ name: 'gen-span' }, stream) as AsyncIterator<string>;
+    await gen.next(); // before any baggage is set
+
+    const baggage = propagation.createBaggage({ k: { value: 'v' } });
+    const withBaggage = propagation.setBaggage(context.active(), baggage);
+    await context.with(withBaggage, () => gen.next());
+
+    assert.deepStrictEqual(seen, [undefined, 'v']);
+  });
+
   it('auto-initializes when TRACEROOT_API_KEY is set and SDK is not yet initialized', async () => {
     // Remove the provider so the SDK is "not initialized"
     await provider.shutdown();
