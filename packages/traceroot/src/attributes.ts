@@ -51,21 +51,29 @@ export const MAX_SPAN_ATTRIBUTE_BYTES = 32 * 1024;
 // unbounded CPU and memory for an input with no size limit of its own.
 class SerializationBudgetError extends Error {}
 
+// Caps how many values a single walk may visit, independent of their byte cost.
+// undefined, function, and symbol property values cost 0 bytes below (see
+// approxCost), so an input with many of them would spend no byte budget while
+// JSON.stringify still visits every one -- the byte budget alone can't bound that
+// walk's CPU cost, only this separate step count can.
+const MAX_SERIALIZATION_STEPS = 100_000;
+
+type SerializationBudget = { remaining: number; steps: number };
+
 // A cheap, conservative byte-cost estimate, used only to bound a budgeted walk early.
 // Doesn't need to match the final JSON size -- only to be cheap to compute and roughly
 // proportional, so a walk charged against this stops within a bounded number of steps
 // regardless of how large or deep the real input is.
 //
-// undefined, functions, and symbols cost nothing: JSON.stringify omits an object
-// property with one of these values entirely rather than emitting anything for it.
-// Charging them the generic object/array cost would spend budget on output that was
-// never actually produced, truncating a value that would have fit once those
-// members are correctly excluded.
-function approxCost(value: unknown): number {
+// undefined, functions, and symbols cost 0 bytes in a plain object: JSON.stringify
+// omits a property with one of these values (and its key) entirely rather than
+// emitting anything for it. Inside an array, though, each becomes the 4-byte literal
+// "null" instead of being omitted, so it's charged accordingly there.
+function approxCost(value: unknown, inArray: boolean): number {
   if (typeof value === 'string') return value.length + 2;
   if (typeof value === 'number' || typeof value === 'boolean' || value === null) return 8;
   if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol') {
-    return 0;
+    return inArray ? 4 : 0;
   }
   return 16; // objects/arrays/Maps/Sets: their own contents add their own cost as visited
 }
@@ -75,9 +83,13 @@ function approxCost(value: unknown): number {
 // silently serializes as `{}` with no error to catch. Map keys are JS values,
 // not JSON keys, so a non-string key is coerced the same way a plain object's
 // bracket-assigned key would be.
-function replacer(budget: { remaining: number }): (key: string, value: unknown) => unknown {
-  return (_key, value) => {
-    budget.remaining -= approxCost(value);
+function replacer(
+  budget: SerializationBudget,
+): (this: unknown, key: string, value: unknown) => unknown {
+  return function replacerFn(this: unknown, _key, value) {
+    budget.steps -= 1;
+    if (budget.steps < 0) throw new SerializationBudgetError();
+    budget.remaining -= approxCost(value, Array.isArray(this));
     if (budget.remaining < 0) throw new SerializationBudgetError();
     if (value instanceof Map) {
       return mapToPlainValue(value, budget);
@@ -97,7 +109,7 @@ function replacer(budget: { remaining: number }): (key: string, value: unknown) 
 //
 // Array.from below materializes the whole Map before the budget can be checked on
 // each entry, so a huge Map's own size is charged against the budget up front too.
-function mapToPlainValue(map: Map<unknown, unknown>, budget: { remaining: number }): unknown {
+function mapToPlainValue(map: Map<unknown, unknown>, budget: SerializationBudget): unknown {
   budget.remaining -= map.size * 8;
   if (budget.remaining < 0) throw new SerializationBudgetError();
 
@@ -154,20 +166,25 @@ const TRUNCATED_PLACEHOLDER = JSON.stringify({
   reason: 'value too large to serialize',
 });
 
+// A value nested deep enough can exceed JSON.stringify's own native recursion limit
+// before the budget above ever gets the chance to trip. Only recognize that specific
+// failure by its V8 message text -- a user's own toJSON() throwing an unrelated
+// RangeError (say, a numeric range check) must not be reported as "too large".
+function isRecursionLimitError(err: unknown): boolean {
+  return err instanceof RangeError && /call stack/i.test(err.message);
+}
+
 export function trySerialize(value: unknown): string | undefined {
-  const budget = { remaining: MAX_SPAN_ATTRIBUTE_BYTES * 2 };
+  const budget: SerializationBudget = {
+    remaining: MAX_SPAN_ATTRIBUTE_BYTES * 2,
+    steps: MAX_SERIALIZATION_STEPS,
+  };
   try {
     const text = JSON.stringify(value, replacer(budget));
     if (text === undefined) return undefined;
     return clampToByteBudget(text, MAX_SPAN_ATTRIBUTE_BYTES);
   } catch (err) {
-    if (err instanceof SerializationBudgetError) {
-      return TRUNCATED_PLACEHOLDER;
-    }
-    // A value nested deep enough can exceed JSON.stringify's own native recursion
-    // limit (a RangeError) before the budget above ever gets the chance to trip --
-    // report it the same way as a budget overrun rather than silently dropping it.
-    if (err instanceof RangeError) {
+    if (err instanceof SerializationBudgetError || isRecursionLimitError(err)) {
       return TRUNCATED_PLACEHOLDER;
     }
     return undefined;

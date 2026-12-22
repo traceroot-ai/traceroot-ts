@@ -118,4 +118,36 @@ describe('trySerialize', () => {
     }
     assert.equal(trySerialize(value), '{"kept":"small"}');
   });
+
+  it('charges an array element JSON.stringify turns into null, unlike an object property', () => {
+    // Inside an array, undefined/function/symbol become the literal null instead of
+    // being dropped -- they must cost real bytes there, not the 0 an object property
+    // with the same value costs.
+    const value = Array.from({ length: 10 }, () => undefined);
+    assert.equal(trySerialize(value), '[null,null,null,null,null,null,null,null,null,null]');
+  });
+
+  it('still bounds total work even when every value costs 0 output bytes', () => {
+    // A huge number of omitted (0-byte) members can't spend the byte budget, so a
+    // separate step count has to be what stops the walk -- otherwise this call would
+    // have to visit every one of a million omitted members before finishing.
+    const value: Record<string, unknown> = {};
+    for (let i = 0; i < 1_000_000; i += 1) {
+      value[`k${i}`] = undefined;
+    }
+    const start = Date.now();
+    const result = JSON.parse(trySerialize(value)!);
+    assert.ok(Date.now() - start < 1000);
+    assert.equal(result.truncated, true);
+  });
+
+  it('does not mistake an unrelated RangeError from user code for a recursion limit', () => {
+    const value = {
+      toJSON() {
+        // A plausible bug in the caller's own code, unrelated to recursion depth.
+        (-1).toString(37);
+      },
+    };
+    assert.equal(trySerialize(value), undefined);
+  });
 });
