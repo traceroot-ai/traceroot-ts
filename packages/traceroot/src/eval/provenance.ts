@@ -121,16 +121,21 @@ function gitBlock(
   return Object.keys(block).length > 0 ? block : null;
 }
 
+/** Whether a CI flag is on. People set `CI=false` to opt a run out, so a false value is off. */
+function flagOn(value: string | undefined): boolean {
+  return !['', '0', 'false', 'no', 'off'].includes((value ?? '').trim().toLowerCase());
+}
+
 function ciBlock(env: NodeJS.ProcessEnv): Record<string, unknown> | null {
   for (const [flag, provider, buildVar] of CI_PROVIDERS) {
-    if (env[flag]) {
+    if (flagOn(env[flag])) {
       const block: Record<string, unknown> = { provider };
       const buildId = env[buildVar];
       if (buildId) block.build_id = buildId;
       return block;
     }
   }
-  if (env['CI']) return { provider: 'ci' };
+  if (flagOn(env['CI'])) return { provider: 'ci' };
   return null;
 }
 
