@@ -252,6 +252,12 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
  * most SDKs that accept `signal`). Matched by name, since it is a DOMException in some
  * runtimes and a plain Error in others. A `TimeoutError` from AbortSignal.timeout() is not
  * included: a deadline being missed is a failure, not a deliberate stop.
+ *
+ * Only aborts that surface as an `AbortError` are recognized. `controller.abort(reason)`
+ * with a custom reason makes fetch (and anything else that rejects with `signal.reason`)
+ * reject with that reason itself, which can't be told apart from any other error here, so
+ * it is still recorded as ERROR. To have such an abort marked cancelled, call `abort()`
+ * with no reason or with `new DOMException(message, 'AbortError')`.
  */
 function _isAbort(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false;
