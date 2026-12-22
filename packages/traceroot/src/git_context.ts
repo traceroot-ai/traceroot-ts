@@ -22,13 +22,31 @@ export function getGitRoot(): string | undefined {
   return _gitRootCache || undefined;
 }
 
-function relativePath(filepath: string): string | undefined {
-  const gitRoot = getGitRoot();
-  if (gitRoot && filepath.startsWith(gitRoot)) {
-    return filepath.slice(gitRoot.length).replace(/^[/\\]/, '');
+const _SDK_SKIP_SEGMENTS = [
+  '/packages/traceroot/src/',
+  '/packages/traceroot/dist/',
+  '/node_modules/',
+];
+
+/** @internal — resolve filepath relative to gitRoot with POSIX separators. */
+export function _relativePath(
+  filepath: string,
+  gitRoot: string | undefined = getGitRoot(),
+): string | undefined {
+  if (!gitRoot) return undefined;
+  const normFile = filepath.replace(/\\/g, '/');
+  const normRoot = gitRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normRoot) return undefined;
+
+  // Compare case-insensitively for Windows drive paths (git prints C:/..., V8 frames may use c:\...).
+  const fold = /^[A-Za-z]:(?:\/|$)/.test(normRoot) || /^[A-Za-z]:\//.test(normFile);
+  const fileKey = fold ? normFile.toLowerCase() : normFile;
+  const rootPrefix = `${fold ? normRoot.toLowerCase() : normRoot}/`;
+
+  if (!fileKey.startsWith(rootPrefix)) {
+    return undefined;
   }
-  // If we can't make the path relative, don't stamp it — avoid leaking absolute paths.
-  return undefined;
+  return normFile.slice(rootPrefix.length) || undefined;
 }
 
 /**
@@ -176,9 +194,13 @@ export function captureSourceLocation(): { file?: string; line?: number; functio
 
   const lines = stack.split('\n').slice(1); // remove "Error" header line
   for (const line of lines) {
-    if (line.includes('/packages/traceroot/src/')) continue;
-    if (line.includes('/node_modules/')) continue;
-    if (line.includes('(node:')) continue; // skip Node.js built-in frames (e.g. node:internal/async_local_storage)
+    const normalizedLine = line.replace(/\\/g, '/');
+    if (
+      _SDK_SKIP_SEGMENTS.some((seg) => normalizedLine.includes(seg)) ||
+      normalizedLine.includes('(node:')
+    ) {
+      continue;
+    }
 
     // Parse "    at functionName (file:line:col)" or "    at file:line:col"
     const match = line.match(/^\s+at (?:(.+?) \()?(.+?):(\d+):\d+\)?$/);
@@ -186,7 +208,7 @@ export function captureSourceLocation(): { file?: string; line?: number; functio
 
     const [, fnName, file, lineStr] = match;
     return {
-      file: relativePath(file),
+      file: _relativePath(file),
       line: parseInt(lineStr, 10),
       functionName: fnName || undefined,
     };
