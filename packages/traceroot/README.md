@@ -17,6 +17,19 @@ Please see the [TypeScript SDK Docs](https://traceroot.ai/docs/tracing/get-start
 - [MCP server](https://traceroot.ai/docs/mcp/get-started)
 - [CLI](https://traceroot.ai/docs/cli/get-started)
 
+## Large telemetry exports
+
+Public OTLP exports are automatically split using a conservative 15 MiB
+uncompressed size estimate to stay below the default 16 MiB transmitted /
+32 MiB decoded ingest limits. A rejected multi-span HTTP 413 response triggers
+smaller exports for that request. Successful requests are not resent by this
+splitter. A single span that still exceeds the receiver's limit is reported
+as a failed export; other spans in the batch are still attempted within the
+configured export timeout. The usual `flush()` / `shutdown()` error handling
+applies.
+
+This does not change internal export mode or truncate captured attributes.
+
 <!-- Links -->
 
 [discord-image]: https://img.shields.io/discord/1395844148568920114?logo=discord&labelColor=%235462eb&logoColor=%23f5f5f5&color=%235462eb
