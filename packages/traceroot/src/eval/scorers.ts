@@ -18,6 +18,7 @@ import { trace } from '@opentelemetry/api';
 
 import type { ScorerContext, Score, DeferredScore } from './types';
 import { canonicalHash } from './canonical';
+import { applyModel } from '../attributes';
 import { observe } from '../observe';
 import { _isGlobalAutoInitSuppressed } from '../spans';
 import { isProviderInstrumented } from '../instrumentation';
@@ -398,9 +399,11 @@ function openaiUsage(raw: unknown): JudgeUsage | undefined {
 /**
  * Emit the judge's token usage on the CURRENT span (the judge's own LLM span, opened by observe()
  * just below). The SDK never computes a dollar cost — it emits the OpenInference token counts and
- * the backend prices them on ingest, exactly as it does for an auto-instrumented LLM call.
+ * the backend prices them on ingest, exactly as it does for an auto-instrumented LLM call. Ingest
+ * reads the counts only from a span that names its model in a model attribute; the metadata copy
+ * is not enough, so the model is stamped alongside them.
  */
-function setJudgeTokenCounts(usage: JudgeUsage): void {
+function setJudgeTokenCounts(usage: JudgeUsage, model: string): void {
   const span = trace.getActiveSpan();
   if (!span) return;
   const set = (key: string, value: number | undefined) => {
@@ -411,6 +414,7 @@ function setJudgeTokenCounts(usage: JudgeUsage): void {
   set(OI_LLM_TOKEN_COUNT_TOTAL, usage.total);
   set(OI_LLM_TOKEN_COUNT_CACHE_READ, usage.cacheRead);
   set(OI_LLM_TOKEN_COUNT_CACHE_CREATION, usage.cacheCreation);
+  applyModel(span, model);
 }
 
 /** How the default dispatch loads a provider SDK. Overridable for tests (see
@@ -604,7 +608,8 @@ export function llmJudge(opts: LlmJudgeOptions, builder?: JudgeBuilder): Scorer 
               // provider's token counts there is what lets the backend price this call: on the
               // integration-traced path above we add no span at all, so the integration's own
               // token attributes remain the only ones (never two spans for one request).
-              if (recordUsage && completion.usage) setJudgeTokenCounts(completion.usage);
+              if (recordUsage && completion.usage)
+                setJudgeTokenCounts(completion.usage, opts.model);
               return completion.text;
             },
             rendered,
