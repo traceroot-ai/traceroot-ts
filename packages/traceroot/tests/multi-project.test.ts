@@ -183,6 +183,35 @@ describe('observe() multi-project attribution', () => {
     assert.equal(spans.length, 2);
     for (const s of spans) assert.equal(s.attributes[PROJECT_ID_ATTR], 'proj-1');
   });
+
+  it('a generator that inherited its project id implicitly keeps it across a resume inside another project scope', async () => {
+    // No explicit projectId on the generator's own observe() call -- it inherits
+    // proj-1 implicitly from the ambient context at creation time, the same way
+    // a plain-OTel span created inside that scope does. The context the span is
+    // layered onto is refreshed on every resume (to pick up a caller's baggage or
+    // current-span changes between two items), but the project id must stay
+    // pinned to what it was at creation, not float to whatever project happens
+    // to be ambient on a later resume.
+    let gen!: AsyncGenerator<number>;
+    await observe({ name: 'root', traceId: RUN_A, projectId: 'proj-1' }, async () => {
+      gen = observe({ name: 'stream' }, async function* () {
+        yield await observe({ name: 'first-step' }, async () => 1);
+        yield await observe({ name: 'second-step' }, async () => 2);
+      }) as AsyncGenerator<number>;
+      await gen.next();
+    });
+
+    // Resume from outside proj-1's scope entirely, inside a different project.
+    await observe({ name: 'unrelated', traceId: RUN_B, projectId: 'proj-2' }, async () => {
+      await gen.next();
+    });
+    await gen.next(); // exhaust so the generator's own span ends
+
+    const spans = exporter.getFinishedSpans();
+    const secondStep = spans.find((s) => s.name === 'second-step');
+    assert.ok(secondStep, 'second-step span should exist');
+    assert.equal(secondStep.attributes[PROJECT_ID_ATTR], 'proj-1');
+  });
 });
 
 describe('observe() projectId gating and validation', () => {

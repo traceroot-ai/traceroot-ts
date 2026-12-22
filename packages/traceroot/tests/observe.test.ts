@@ -329,6 +329,10 @@ describe('observe()', () => {
     await context.with(withBaggage, () => gen.next());
 
     assert.deepStrictEqual(seen, [undefined, 'v']);
+
+    // stream() has exactly two yields; exhaust it so _observeAsyncGenerator
+    // reaches its finally block and ends the span instead of leaving it open.
+    await gen.next();
   });
 
   it('auto-initializes when TRACEROOT_API_KEY is set and SDK is not yet initialized', async () => {
