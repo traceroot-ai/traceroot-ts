@@ -9,6 +9,8 @@ import {
 } from '@opentelemetry/api';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { SpanExporter } from '@opentelemetry/sdk-trace-base';
+import { PUBLIC_EXPORT_BYTE_BUDGET, SizeLimitedSpanExporter } from './size-limited-exporter';
 import {
   OpenInferenceBatchSpanProcessor,
   OpenInferenceSimpleSpanProcessor,
@@ -42,7 +44,7 @@ let _autoInitDisabled = false;
 let _tracingActive = false;
 let _provider: NodeTracerProvider | undefined;
 // Flushed after the provider: the batch processor's flush does not wait for an export in flight.
-let _redactingExporter: RedactingSpanExporter | undefined;
+let _flushExporter: SpanExporter | undefined;
 // Resolved on initialize() so the offline-eval module can reach the same credentials
 // (parity with the Python client that eval's _resolve_credentials reads).
 let _apiKey: string | undefined;
@@ -235,17 +237,24 @@ export class TraceRoot {
     };
     const target = resolveExportTarget(baseUrl, apiKey, sdkHeaders, options.internalExport);
 
+    const timeoutSec = Number(process.env['TRACEROOT_TIMEOUT'] || DEFAULT_TIMEOUT_SEC);
     const otlpExporter = new OTLPTraceExporter({
       url: target.url,
       headers: target.headers,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       compression: 'gzip' as any,
     });
+    // Internal ingest has its own contract. Public requests are byte-budgeted
+    // after redaction, so captured data is only rewritten once, before splitting.
+    const sizeLimitedExporter = target.internal
+      ? undefined
+      : new SizeLimitedSpanExporter(otlpExporter, PUBLIC_EXPORT_BYTE_BUDGET, timeoutSec * 1000);
+    const transport = sizeLimitedExporter ?? otlpExporter;
     const redactingExporter =
       options.redact !== undefined
-        ? new RedactingSpanExporter(otlpExporter, options.redact)
+        ? new RedactingSpanExporter(transport, options.redact)
         : undefined;
-    const exporter = redactingExporter ?? otlpExporter;
+    const exporter = redactingExporter ?? transport;
 
     const environment = options.environment ?? process.env['TRACEROOT_ENVIRONMENT'];
 
@@ -305,7 +314,6 @@ export class TraceRoot {
       process.env['TRACEROOT_FLUSH_INTERVAL'] || DEFAULT_FLUSH_INTERVAL_SEC,
     );
     const flushAt = Number(process.env['TRACEROOT_FLUSH_AT'] || DEFAULT_FLUSH_AT);
-    const timeoutSec = Number(process.env['TRACEROOT_TIMEOUT'] || DEFAULT_TIMEOUT_SEC);
 
     // ── Vercel AI SDK: wrap the exporter in OpenInference span processors ──────
     // These processors enrich spans emitted by Vercel AI SDK's experimental_telemetry
@@ -325,7 +333,7 @@ export class TraceRoot {
     _provider = new NodeTracerProvider(
       target.internal ? { idGenerator: new ContextIdGenerator() } : {},
     );
-    _redactingExporter = redactingExporter;
+    _flushExporter = redactingExporter ?? sizeLimitedExporter;
     _provider.addSpanProcessor(
       new TraceRootSpanProcessor(innerProcessor, {
         environment,
@@ -373,7 +381,7 @@ export class TraceRoot {
       propagation.disable();
       void _provider.shutdown().catch(() => {});
       _provider = undefined;
-      _redactingExporter = undefined;
+      _flushExporter = undefined;
       _tracingActive = false;
       throw err;
     }
@@ -412,7 +420,7 @@ export class TraceRoot {
     try {
       await _provider?.forceFlush();
     } finally {
-      await _redactingExporter?.forceFlush();
+      await _flushExporter?.forceFlush?.();
     }
   }
 
@@ -427,7 +435,7 @@ export class TraceRoot {
       _isInitialized = false;
       _tracingActive = false;
       _provider = undefined;
-      _redactingExporter = undefined;
+      _flushExporter = undefined;
       _exportTarget = undefined;
       _setInternalMode(false);
       _resetObserveState();
@@ -460,7 +468,7 @@ export function _resetForTesting(): void {
   _redact = undefined;
   _tracingActive = false;
   _provider = undefined;
-  _redactingExporter = undefined;
+  _flushExporter = undefined;
   _exportTarget = undefined;
   _setInternalMode(false);
   _resetTraceIdState();
