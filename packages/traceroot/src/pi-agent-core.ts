@@ -98,7 +98,7 @@ export interface ToolIoCapture {
 /**
  * Structural shape of `@earendil-works/pi-agent-core`'s `Agent`. Narrower than
  * pi.ts's `AgentSessionInstance`: no steer()/followUp()/dispose() — every run goes
- * through prompt(), so (unlike pi-coding-agent) there is no "stray event before any
+ * through prompt() or continue(), so (unlike pi-coding-agent) there is no "stray event before any
  * root exists" scenario to guard against; see handlePiAgentCoreEvent() below.
  */
 export interface PiAgentCoreInstance {
@@ -106,6 +106,8 @@ export interface PiAgentCoreInstance {
   /** pi-agent-core's public AgentState; read at message_start for a captureContent function's llm_input. */
   readonly state?: { readonly messages?: readonly AgentMessage[]; readonly systemPrompt?: string };
   prompt(text: string, options?: unknown): Promise<void>;
+  /** Runs the loop again from the current transcript, e.g. to retry a failed call. Optional so a partial double can still be instrumented. */
+  continue?(): Promise<void>;
   subscribe(listener: (event: AgentEvent) => void): () => void;
 }
 
@@ -154,7 +156,7 @@ function tracer(): Pick<Tracer, 'startSpan'> {
 }
 
 // Force-closes every span still open on a run's state (tool spans, then the LLM
-// span). The root itself is finalized separately by tracedPrompt's own settle path.
+// span). The root itself is finalized separately by traceRun's own settle path.
 function sweepRunState(state: RunState): void {
   for (const span of state.tools.values()) {
     closeDanglingSpan(span);
@@ -195,7 +197,7 @@ function toolIoCapture(config: PiAgentCoreConfig): ToolIoCapture | undefined {
  * has steer()/followUp() entry points that can emit message_start/tool_execution_start
  * before any prompt() ever ran — see pi.ts's handleEvent() and 07e5dbe's fix to it),
  * pi-agent-core's Agent has no such entry point. Every event this listener sees is
- * necessarily inside a state a tracedPrompt() call created, so there is no
+ * necessarily inside a state a traceRun() call created, so there is no
  * "no established root" event to mis-parent in the first place — the class of bug
  * 07e5dbe closed has no fallback site here to reopen.
  */
@@ -315,7 +317,7 @@ function handlePiAgentCoreEvent(
 }
 
 /**
- * Patches `Agent.prototype.prompt`/`subscribe` from `@earendil-works/pi-agent-core`.
+ * Patches `Agent.prototype.prompt`/`continue` from `@earendil-works/pi-agent-core`.
  * On prompt(): the AGENT root span parents on `context.active()` — never a bare
  * ROOT_CONTEXT — so when the host has an active span (including one holding a
  * forced trace id, e.g. traceroot's internal-export `observe()` wrapper; see
@@ -363,9 +365,14 @@ export function instrumentPiAgentCore(sdk: unknown, config: PiAgentCoreConfig = 
     });
   };
 
-  const originalPrompt = proto.prompt;
-  const tracedPrompt = function (this: PiAgentCoreInstance, text: string, options?: unknown) {
-    ensureSubscribed(this);
+  /** Runs `run` as one traced agent run: its own AGENT span (unless nested) and event state. */
+  const traceRun = (
+    agent: PiAgentCoreInstance,
+    name: string,
+    text: string | undefined,
+    run: () => Promise<void>,
+  ): Promise<void> => {
+    ensureSubscribed(agent);
 
     const parentCtx = context.active();
     // A host that opened its own span around the run, and asked for it, gets
@@ -378,18 +385,18 @@ export function instrumentPiAgentCore(sdk: unknown, config: PiAgentCoreConfig = 
     const root = nested
       ? undefined
       : openRootSpan(tracer(), parentCtx, {
-          text: typeof text === 'string' ? text : undefined,
-          sessionId: this.sessionId,
+          text,
+          sessionId: agent.sessionId,
           captureContent: resolved.captureContent,
         });
-    root?.updateName('Agent.prompt');
+    root?.updateName(name);
     const rootCtx = root ? trace.setSpan(parentCtx, root) : parentCtx;
-    const state: RunState = { agent: this, root, rootCtx, tools: new Map() };
+    const state: RunState = { agent, root, rootCtx, tools: new Map() };
     // One RunState per Agent: a second prompt() overlapping the first would
     // otherwise route both runs' events into whichever state was set last, and
     // the first run's settle path would delete the second's state. Close the
     // prior run out as superseded (its spans force_closed) before replacing it.
-    const prior = states.get(this);
+    const prior = states.get(agent);
     if (prior) {
       prior.superseded = true;
       sweepRunState(prior);
@@ -400,7 +407,7 @@ export function instrumentPiAgentCore(sdk: unknown, config: PiAgentCoreConfig = 
         });
       }
     }
-    states.set(this, state);
+    states.set(agent, state);
 
     const finalize = (
       status: { code: SpanStatusCode; message?: string },
@@ -409,7 +416,7 @@ export function instrumentPiAgentCore(sdk: unknown, config: PiAgentCoreConfig = 
       sweepRunState(state);
       // Only the current run may clear the slot; a superseded run finalizing
       // late must not delete the run that replaced it.
-      if (states.get(this) === state) states.delete(this);
+      if (states.get(agent) === state) states.delete(agent);
       // A superseded run's root was already ended (as ERROR) by the prompt()
       // that replaced it; ending it twice would only log an OTel warning. A
       // nested run has no root of its own: its outcome is the host's to record.
@@ -419,7 +426,7 @@ export function instrumentPiAgentCore(sdk: unknown, config: PiAgentCoreConfig = 
 
     let result: Promise<void>;
     try {
-      result = context.with(rootCtx, () => originalPrompt.call(this, text, options));
+      result = context.with(rootCtx, run);
     } catch (err) {
       finalize({ code: SpanStatusCode.ERROR, message: String(err) }, err);
       throw err;
@@ -438,7 +445,20 @@ export function instrumentPiAgentCore(sdk: unknown, config: PiAgentCoreConfig = 
       },
     );
   };
-  proto.prompt = tracedPrompt;
+  const originalPrompt = proto.prompt;
+  proto.prompt = function (this: PiAgentCoreInstance, text: string, options?: unknown) {
+    const input = typeof text === 'string' ? text : undefined;
+    return traceRun(this, 'Agent.prompt', input, () => originalPrompt.call(this, text, options));
+  };
+  // continue() starts a run of its own, without going through prompt(). While a run is in
+  // progress pi rejects it, so leave that run's trace alone.
+  const originalContinue = proto.continue;
+  if (typeof originalContinue === 'function') {
+    proto.continue = function (this: PiAgentCoreInstance) {
+      if (states.has(this)) return originalContinue.call(this);
+      return traceRun(this, 'Agent.continue', undefined, () => originalContinue.call(this));
+    };
+  }
   Object.defineProperty(proto, WRAPPED, { value: true, enumerable: false });
 
   return sdk;
