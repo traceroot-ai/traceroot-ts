@@ -142,6 +142,8 @@ interface RunState {
   // Set when a later prompt() on the same Agent took over: the root is already
   // ended, so this run's own settle path must not touch it again.
   superseded?: boolean;
+  /** Started by continue() rather than prompt(). */
+  continued?: boolean;
 }
 
 // resolve at use, never capture: TraceRoot.shutdown() calls trace.disable(), which
@@ -391,7 +393,13 @@ export function instrumentPiAgentCore(sdk: unknown, config: PiAgentCoreConfig = 
         });
     root?.updateName(name);
     const rootCtx = root ? trace.setSpan(parentCtx, root) : parentCtx;
-    const state: RunState = { agent, root, rootCtx, tools: new Map() };
+    const state: RunState = {
+      agent,
+      root,
+      rootCtx,
+      tools: new Map(),
+      continued: name === 'Agent.continue',
+    };
     // One RunState per Agent: a second prompt() overlapping the first would
     // otherwise route both runs' events into whichever state was set last, and
     // the first run's settle path would delete the second's state. Close the
@@ -447,6 +455,8 @@ export function instrumentPiAgentCore(sdk: unknown, config: PiAgentCoreConfig = 
   };
   const originalPrompt = proto.prompt;
   proto.prompt = function (this: PiAgentCoreInstance, text: string, options?: unknown) {
+    // pi rejects a prompt() while a continue() is in progress, so leave that run's trace alone.
+    if (states.get(this)?.continued) return originalPrompt.call(this, text, options);
     const input = typeof text === 'string' ? text : undefined;
     return traceRun(this, 'Agent.prompt', input, () => originalPrompt.call(this, text, options));
   };
