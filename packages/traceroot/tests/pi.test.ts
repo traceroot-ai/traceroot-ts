@@ -606,6 +606,54 @@ describe('pi instrumentation', () => {
     assert.equal(toolSpans[1]!.name, 'read: x.txt');
   });
 
+  // pi resolves prompt() when a run fails: the failure is only in the last assistant message.
+  for (const [stopReason, errorMessage, expected] of [
+    ['error', 'rate limited', 'rate limited'],
+    ['aborted', undefined, 'aborted'],
+  ] as const) {
+    it(`a run that ends with stopReason ${stopReason} marks the AGENT span as ERROR`, async () => {
+      const { capture, Session } = makeRig();
+      const session = new Session();
+
+      const failed = assistantMessage({ stopReason, errorMessage });
+      const done = session.prompt('hi');
+      session.emit({ type: 'agent_start' });
+      session.emit({ type: 'message_start', message: failed });
+      session.emit({ type: 'message_end', message: failed });
+      session.emit({ type: 'turn_end', message: failed, toolResults: [] });
+      session.emit({ type: 'agent_end', messages: [failed], willRetry: false });
+      await done;
+
+      const root = capture.spans.find((s) => s.name === 'AgentSession.prompt')!;
+      assert.equal(root.status.code, 2 /* SpanStatusCode.ERROR */);
+      assert.equal(root.status.message, expected);
+    });
+  }
+
+  it('a run whose retry succeeds, and the prompt after a failed one, leave the AGENT span OK', async () => {
+    const { capture, Session } = makeRig();
+    const session = new Session();
+    const failed = assistantMessage({ stopReason: 'error', errorMessage: 'rate limited' });
+
+    const retried = session.prompt('one');
+    session.emit({ type: 'agent_end', messages: [failed], willRetry: true });
+    session.emit({ type: 'agent_end', messages: [assistantMessage()], willRetry: false });
+    await retried;
+
+    const failing = session.prompt('two');
+    session.emit({ type: 'agent_end', messages: [failed], willRetry: false });
+    await failing;
+    const handled = session.prompt('/handled-command');
+    session.resolvePrompt();
+    await handled;
+
+    const roots = capture.spans.filter((s) => s.name === 'AgentSession.prompt');
+    assert.deepEqual(
+      roots.map((s) => s.status.code),
+      [1 /* OK */, 2 /* ERROR */, 1 /* OK */],
+    );
+  });
+
   it('a failed LLM turn (stopReason error) marks the LLM span as ERROR', async () => {
     const { capture, Session } = makeRig();
     const session = new Session();

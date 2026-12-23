@@ -467,6 +467,33 @@ describe('instrumentPiAgentCore', () => {
     assert.equal(roots()[1].status.code, SpanStatusCode.OK);
   });
 
+  // pi-agent-core's Agent catches a failed run (handleRunFailure): prompt() resolves and the
+  // failure is only in the final assistant message.
+  it('marks the AGENT span as ERROR when the run fails without rejecting', async () => {
+    const Base = makeFakeAgentClass();
+    class Failing extends Base {
+      async prompt(_text: string): Promise<void> {
+        const message = {
+          role: 'assistant',
+          model: 'm1',
+          provider: 'p1',
+          stopReason: 'error',
+          errorMessage: 'rate limited',
+          content: [{ type: 'text', text: '' }],
+        };
+        for (const type of ['message_start', 'message_end']) {
+          this.listeners.forEach((l) => l({ type, message }));
+        }
+        this.listeners.forEach((l) => l({ type: 'agent_end', messages: [message] }));
+      }
+    }
+    instrumentPiAgentCore({ Agent: Failing });
+    await new Failing().prompt('x');
+    const root = exporter.getFinishedSpans().find((s) => s.name === 'Agent.prompt')!;
+    assert.equal(root.status.code, SpanStatusCode.ERROR);
+    assert.equal(root.status.message, 'rate limited');
+  });
+
   it('closes dangling spans when the run throws', async () => {
     const Base = makeFakeAgentClass();
     class Throwing extends Base {
