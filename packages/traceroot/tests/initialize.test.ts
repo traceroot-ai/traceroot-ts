@@ -33,9 +33,13 @@ describe('TraceRoot.initialize()', () => {
     const saved = process.env['TRACEROOT_HOST_URL'];
     process.env['TRACEROOT_HOST_URL'] = '';
     try {
+      TraceRoot._clearCredentials();
       assert.equal(TraceRoot.resolveCredentials().baseUrl, 'https://app.traceroot.ai');
       TraceRoot.initialize({ apiKey: 'test-key', disableBatch: true });
-      assert.equal(TraceRoot.resolveCredentials().baseUrl, 'https://app.traceroot.ai');
+      assert.equal(
+        _getExportTargetForTesting()?.url,
+        'https://app.traceroot.ai/api/v1/public/traces',
+      );
     } finally {
       if (saved === undefined) delete process.env['TRACEROOT_HOST_URL'];
       else process.env['TRACEROOT_HOST_URL'] = saved;
