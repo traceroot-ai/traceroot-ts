@@ -607,6 +607,19 @@ describe('reporting (cloud-only)', () => {
       assert.equal(res.candidate_output, null);
     });
 
+    it('evaluate() keeps the configured redact when TRACEROOT_ENABLED is false', async () => {
+      mockBackend({});
+      TraceRoot.initialize({ redact: () => ({}) });
+      const ds = new Dataset('d');
+      ds.datasetId = 'ds_1';
+      ds.datasetVersionId = 'dsv_1';
+      ds.upsert({ input: 'a@b.com', id: 'c0', expected: 'a@b.com' });
+      await evaluate({ name: 'r', dataset: ds, task: echo, scorers: [exact] });
+      const res = calls.find((c) => c.url.endsWith('/results'))!.body;
+      assert.equal(res.candidate_output, null);
+      assert.ok(!JSON.stringify(res).includes('a@b.com'));
+    });
+
     it('redacts the full text before clamping it to the contract limits', async () => {
       // The email straddles the explanation cut: clamped first, redact would see only `a@b.c`.
       mockBackend({});

@@ -2,6 +2,7 @@
 import {
   context,
   Context,
+  ProxyTracerProvider,
   trace,
   SpanStatusCode,
   Span as OtelSpan,
@@ -19,6 +20,7 @@ import {
   withForcedTraceId,
 } from './trace-id';
 import { contextWithoutProjectId, contextWithProjectId, shouldAttachProjectId } from './project-id';
+import { inLocalEval } from './local-eval';
 
 export interface Span {
   readonly spanId: string;
@@ -81,7 +83,14 @@ export function wrapSpan(otel: OtelSpan): Span {
   return new TracerootSpan(otel);
 }
 
-let _tracer: ReturnType<typeof trace.getTracer> | undefined;
+// This provider never gets a delegate. Its spans do not reach an application-owned exporter.
+export const _nonRecordingTracer = new ProxyTracerProvider().getTracer('traceroot-ts');
+
+/** @internal Select the tracer for SDK-owned spans at the time the call starts. */
+export function _getSdkTracer(): Tracer | undefined {
+  return TraceRoot._isTurnedOff() ? undefined : trace.getTracer('traceroot-ts');
+}
+
 let _hasWarnedUninit = false;
 
 // While > 0, startSpan()/observe() must NOT lazily initialize the global exporting
@@ -93,6 +102,8 @@ let _hasWarnedUninit = false;
 // runs a local run's cases under context.with(suppressTracing(...)), so any span started on
 // that context is non-recording and never exported. That mechanism is origin-scoped — a
 // concurrent reported run on a different context still exports normally (traceroot-ai/traceroot#1969).
+// A local run's cases are also marked in local-eval.ts, so one still running after the run returned
+// (a cancelled run stops waiting for it) stays suppressed once the count is back to 0.
 let _suppressGlobalAutoInitDepth = 0;
 export function _pushSuppressGlobalAutoInit(): void {
   _suppressGlobalAutoInitDepth += 1;
@@ -101,7 +112,12 @@ export function _popSuppressGlobalAutoInit(): void {
   _suppressGlobalAutoInitDepth = Math.max(0, _suppressGlobalAutoInitDepth - 1);
 }
 export function _isGlobalAutoInitSuppressed(): boolean {
-  return _suppressGlobalAutoInitDepth > 0;
+  return _suppressGlobalAutoInitDepth > 0 || inLocalEval();
+}
+
+/** @internal Whether spans are unrecorded by choice, so "initialize() was not called" would be wrong. */
+export function _isTracingOffOnPurpose(): boolean {
+  return TraceRoot._isTurnedOff() || isTracingSuppressed(context.active()) || inLocalEval();
 }
 
 export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): Span {
@@ -114,15 +130,10 @@ export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): S
     // and can await a dynamic import), startSpan() is synchronous, so it must init
     // BEFORE creating the span or the first span would be dropped. initialize() is
     // synchronous and safe to call repeatedly.
-    if (
-      process.env['TRACEROOT_API_KEY'] &&
-      !TraceRoot.isInitialized() &&
-      _suppressGlobalAutoInitDepth === 0
-    ) {
-      TraceRoot.initialize();
+    if (process.env['TRACEROOT_API_KEY'] && !_isGlobalAutoInitSuppressed()) {
+      TraceRoot._autoInitialize();
     }
-    _tracer ??= trace.getTracer('traceroot-ts');
-    tracer = _tracer;
+    tracer = _getSdkTracer() ?? _nonRecordingTracer;
   }
 
   if (options.traceId !== undefined && options.parent !== undefined) {
@@ -167,13 +178,9 @@ export function startSpan(options: StartSpanOptions, tracerOverride?: Tracer): S
   // local run), so telling that caller to call initialize() would be wrong advice. A DEFAULT
   // tracer that does not record because the active context is suppressed (any startSpan()/
   // observe() call made from inside a local run's task) is the same kind of deliberate choice,
-  // just made via the context instead of via tracerOverride -- same exemption.
-  if (
-    !tracerOverride &&
-    !otel.isRecording() &&
-    !isTracingSuppressed(context.active()) &&
-    !_hasWarnedUninit
-  ) {
+  // just made via the context instead of via tracerOverride -- same exemption. Without a context
+  // manager that suppression doesn't reach the task, so the local-run mark exempts it too.
+  if (!tracerOverride && !otel.isRecording() && !_isTracingOffOnPurpose() && !_hasWarnedUninit) {
     _hasWarnedUninit = true;
     console.warn(
       '[traceroot] startSpan() called but TraceRoot.initialize() was not called. Spans will not be recorded.',
@@ -207,6 +214,5 @@ export function usingSpan<T>(span: Span, fn: () => T): T {
 
 /** @internal test reset */
 export function _resetSpansState(): void {
-  _tracer = undefined;
   _hasWarnedUninit = false;
 }
