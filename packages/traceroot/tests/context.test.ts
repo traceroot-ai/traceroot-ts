@@ -88,12 +88,15 @@ describe('updateCurrentSpan()', () => {
     assert.equal(span.attributes['traceroot.llm.model_parameters'], JSON.stringify(params));
   });
 
-  it('sets traceroot.llm.usage as JSON on the active span', async () => {
-    const usage = { inputTokens: 100, outputTokens: 50 };
+  it('records token counts and preserves custom usage fields on the active span', async () => {
+    const usage = { input: 100, output: 50, customCount: 7 };
     await observe({ name: 'x' }, async () => {
       updateCurrentSpan({ usage });
     });
     const [span] = exporter.getFinishedSpans();
+    assert.equal(span.attributes['llm.token_count.prompt'], 100);
+    assert.equal(span.attributes['llm.token_count.completion'], 50);
+    assert.equal(span.attributes['llm.token_count.total'], 150);
     assert.equal(span.attributes['traceroot.llm.usage'], JSON.stringify(usage));
   });
 
