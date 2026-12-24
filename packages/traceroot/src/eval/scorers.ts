@@ -587,25 +587,28 @@ export function llmJudge(opts: LlmJudgeOptions, builder?: JudgeBuilder): Scorer 
     // and self-instrument a default-dispatch call the integration also traces (nested LLM spans).
     // ...unless a local run has suppressed global auto-init: initializing here would defeat
     // local: true by bringing up the exporting provider for the judge's own model call.
-    if (opts.complete === undefined && !TraceRoot.isInitialized() && !_isGlobalAutoInitSuppressed())
-      TraceRoot.initialize();
+    if (opts.complete === undefined && !_isGlobalAutoInitSuppressed()) TraceRoot._autoInitialize();
     const providerTraced = opts.complete === undefined && providerIntegrationTraces(opts.model);
-    const text = providerTraced
-      ? (await call(rendered)).text
-      : await observe(
-          // rendered messages are the span input, the model's response the output, type = llm.
-          { name: `llm_judge:${opts.name}`, type: 'llm', metadata: { model: opts.model } },
-          async (msgs: JudgeMessage[]) => {
-            const completion = await call(msgs);
-            // Inside observe(), the active span IS the judge's own LLM span. Recording the
-            // provider's token counts there is what lets the backend price this call: on the
-            // integration-traced path above we add no span at all, so the integration's own
-            // token attributes remain the only ones (never two spans for one request).
-            if (completion.usage) setJudgeTokenCounts(completion.usage);
-            return completion.text;
-          },
-          rendered,
-        );
+    const text =
+      providerTraced || TraceRoot._isTurnedOff()
+        ? (await call(rendered)).text
+        : await observe(
+            // rendered messages are the span input, the model's response the output, type = llm.
+            { name: `llm_judge:${opts.name}`, type: 'llm', metadata: { model: opts.model } },
+            async (msgs: JudgeMessage[]) => {
+              // observe() may have awaited auto-initialization while the app opted out. In
+              // that case this callback runs directly in the application's active context.
+              const recordUsage = !TraceRoot._isTurnedOff();
+              const completion = await call(msgs);
+              // Inside observe(), the active span IS the judge's own LLM span. Recording the
+              // provider's token counts there is what lets the backend price this call: on the
+              // integration-traced path above we add no span at all, so the integration's own
+              // token attributes remain the only ones (never two spans for one request).
+              if (recordUsage && completion.usage) setJudgeTokenCounts(completion.usage);
+              return completion.text;
+            },
+            rendered,
+          );
     return {
       name: opts.name,
       value: parseJudgeOutput(text ?? '', outputType),

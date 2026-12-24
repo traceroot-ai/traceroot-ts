@@ -42,6 +42,8 @@ import { collector as usageCollector } from './eval/usage';
 const DEFAULT_BASE_URL = 'https://app.traceroot.ai';
 
 let _isInitialized = false;
+// Set by initialize({ enabled: false }), so a traced call does not start the SDK after it.
+let _autoInitDisabled = false;
 let _tracingActive = false;
 let _provider: NodeTracerProvider | undefined;
 // Flushed after the provider: the batch processor's flush does not wait for an export in flight.
@@ -248,9 +250,16 @@ export class TraceRoot {
 
   static initialize(options: InitializeOptions = {}): void {
     const enabled = options.enabled ?? process.env['TRACEROOT_ENABLED'] !== 'false';
+    // Only the option counts: TRACEROOT_ENABLED is read again on every automatic start.
+    _autoInitDisabled = !(options.enabled ?? true);
     // Kept even with tracing disabled: eval uploads can still run on ambient credentials.
     if (!_isInitialized) _redact = options.redact;
     if (!enabled) {
+      if (_isInitialized && _autoInitDisabled) {
+        console.warn(
+          '[traceroot] initialize({ enabled: false }) called after tracing started. Tracing stays on until shutdown().',
+        );
+      }
       // An explicit `enabled: false` opts out, as it would leave a reported run uninstrumented.
       if (_usageCaptureArmed && options.enabled !== false) prepareUsageCapture(options);
       return;
@@ -454,6 +463,18 @@ export class TraceRoot {
     });
   }
 
+  /** @internal Whether an explicit opt-out applies to new spans. A running SDK stays active until shutdown. */
+  static _isTurnedOff(): boolean {
+    return _autoInitDisabled && !_isInitialized;
+  }
+
+  /** @internal Start the SDK for a traced call, unless the caller turned tracing off with
+   *  initialize({ enabled: false }). Every automatic start goes through here, and keeps the
+   *  caller's redact: without it, spans and eval results would leave unredacted. */
+  static _autoInitialize(): void {
+    if (!_isInitialized && !_autoInitDisabled) TraceRoot.initialize({ redact: _redact });
+  }
+
   /**
    * Flush buffered spans to the exporter. In batched mode (the default) this rejects
    * if an in-flight export failed (e.g. the ingest route returned an error status) —
@@ -470,9 +491,22 @@ export class TraceRoot {
   }
 
   static async shutdown(): Promise<void> {
+    // Before startup, any global OTel registrations belong to the application.
+    if (!_provider && !_captureProvider) return;
+    // The capture provider is always released. Only the tracer slot decides whether the global
+    // APIs are released: they are while one of TraceRoot's providers is the global tracer
+    // delegate. While another provider holds that slot, all three stay, and the context manager
+    // and propagator left behind can be the ones TraceRoot's own registration set.
+    const delegate = globalTracerDelegate();
+    const ownsGlobals = [_provider, _captureProvider].some(
+      (p) => p !== undefined && p === delegate,
+    );
     try {
-      await _provider?.shutdown();
-      await _captureProvider?.shutdown();
+      try {
+        await _provider?.shutdown();
+      } finally {
+        await _captureProvider?.shutdown();
+      }
     } finally {
       // Reset even when shutdown() rejects (e.g. a flush failure) — otherwise
       // the SDK is left claiming to be initialized with internal mode still on.
@@ -490,9 +524,11 @@ export class TraceRoot {
 
       // Release the global tracer/context/propagation registration so a later
       // initialize() re-registers cleanly instead of losing to this dead provider.
-      trace.disable();
-      context.disable();
-      propagation.disable();
+      if (ownsGlobals) {
+        trace.disable();
+        context.disable();
+        propagation.disable();
+      }
     }
   }
 
@@ -553,6 +589,7 @@ export class TraceRoot {
 /** @internal */
 export function _resetForTesting(): void {
   _isInitialized = false;
+  _autoInitDisabled = false;
   _redact = undefined;
   _tracingActive = false;
   _provider = undefined;

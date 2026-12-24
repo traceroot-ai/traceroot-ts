@@ -78,7 +78,9 @@ interface CallReading {
 }
 
 // First present convention wins per field; conventions are never summed. These are the attributes
-// TraceRoot reads, in its order.
+// TraceRoot reads, in its order. `llm.token_count.total` is read here only: TraceRoot stores input
+// plus output as a call's total. TraceRoot's `cache_write_1h` names aren't read, on purpose: they
+// split the price within cache writes and add no tokens.
 const INPUT_KEYS = [
   'llm.token_count.prompt',
   'gen_ai.usage.input_tokens',
@@ -112,6 +114,7 @@ const CACHE_READ_KEYS = [
 const CACHE_WRITE_KEYS = [
   'llm.token_count.prompt_details.cache_write',
   'llm.token_count.prompt_details.cache_creation',
+  'gen_ai.usage.cache_write.input_tokens',
   'gen_ai.usage.cache_creation.input_tokens',
   'gen_ai.usage.cache_creation_input_tokens',
   'gen_ai.usage.cache_write_input_tokens',
@@ -121,6 +124,7 @@ const CACHE_WRITE_KEYS = [
 ];
 const REASONING_KEYS = [
   'llm.token_count.completion_details.reasoning',
+  'gen_ai.usage.reasoning.output_tokens',
   'gen_ai.usage.reasoning_tokens',
   'gen_ai.usage.output_details.reasoning_tokens',
   'gen_ai.usage.details.reasoning_tokens',
@@ -128,6 +132,20 @@ const REASONING_KEYS = [
   'ai.usage.reasoningTokens',
 ];
 const COST_KEYS = ['llm.cost.total'];
+
+/** @internal The lists above, for the test that keeps them in step with TraceRoot's. */
+export function _usageKeysForTesting(): Record<string, readonly string[]> {
+  return {
+    input: INPUT_KEYS,
+    embeddingInput: EMBEDDING_INPUT_KEYS,
+    output: OUTPUT_KEYS,
+    total: TOTAL_KEYS,
+    cacheRead: CACHE_READ_KEYS,
+    cacheWrite: CACHE_WRITE_KEYS,
+    reasoning: REASONING_KEYS,
+    cost: COST_KEYS,
+  };
+}
 
 /** The kinds TraceRoot tells apart here: a model call, work of its own, and any other span. It
  *  stores an embedding as an LLM call, and a decision is a model call too. */

@@ -24,6 +24,7 @@ import {
 import { CANCEL_SAVE_MS } from '../src/eval/engine';
 import {
   CaseUsageRecorder,
+  _usageKeysForTesting,
   collector,
   emptyBucket,
   sumUsage,
@@ -278,6 +279,21 @@ describe('usage buckets', () => {
     assertCoverage(task);
   });
 
+  it('reads the current GenAI names for cache writes and reasoning ahead of the older ones', async () => {
+    const rec = new CaseUsageRecorder();
+    withUsageScope(rec, 'task', () => {
+      llm({
+        'gen_ai.usage.cache_write.input_tokens': 200,
+        'gen_ai.usage.cache_creation.input_tokens': 9,
+        'gen_ai.usage.reasoning.output_tokens': 40,
+        'gen_ai.usage.reasoning_tokens': 6,
+      }).end();
+    });
+    const { task } = await rec.finish();
+    assert.equal(task.cache_write_tokens, 200);
+    assert.equal(task.reasoning_tokens, 40);
+  });
+
   it('a run sums its cases, counts included; a sum stays null only when null in every case', () => {
     const a: CaseUsage = {
       task: bucket({
@@ -335,6 +351,85 @@ describe('usage buckets', () => {
     assertCoverage(total.scorers);
     assert.equal(sumUsage([null, undefined]), null, 'not captured in any case');
     assert.equal(sumUsage([]), null);
+  });
+});
+
+// The usage attribute names TraceRoot reads, in its order, copied from
+// backend/worker/otel_transform.py at traceroot main 9d8612d07. Change them together with it.
+const TRACEROOT_KEYS: Record<string, string[]> = {
+  input: [
+    'llm.token_count.prompt',
+    'gen_ai.usage.input_tokens',
+    'gen_ai.usage.prompt_tokens',
+    'decision.token_count.input',
+    'ai.usage.inputTokens',
+    'ai.usage.promptTokens',
+  ],
+  // On a Vercel AI SDK embedding call.
+  embeddingInput: [
+    'llm.token_count.prompt',
+    'gen_ai.usage.input_tokens',
+    'gen_ai.usage.prompt_tokens',
+    'decision.token_count.input',
+    'ai.usage.inputTokens',
+    'ai.usage.promptTokens',
+    'ai.usage.tokens',
+  ],
+  output: [
+    'llm.token_count.completion',
+    'gen_ai.usage.output_tokens',
+    'gen_ai.usage.completion_tokens',
+    'decision.token_count.output',
+    'ai.usage.outputTokens',
+    'ai.usage.completionTokens',
+  ],
+  cacheRead: [
+    'llm.token_count.prompt_details.cache_read',
+    'gen_ai.usage.cache_read.input_tokens',
+    'gen_ai.usage.cache_read_input_tokens',
+    'gen_ai.usage.input_cached_tokens',
+    'gen_ai.usage.details.cache_read_tokens',
+    'gen_ai.usage.cache_read_tokens',
+    'gen_ai.usage.details.cache_read_input_tokens',
+    'ai.usage.cachedInputTokens',
+    'ai.usage.inputTokenDetails.cacheReadTokens',
+  ],
+  cacheWrite: [
+    'llm.token_count.prompt_details.cache_write',
+    'llm.token_count.prompt_details.cache_creation',
+    'gen_ai.usage.cache_write.input_tokens',
+    'gen_ai.usage.cache_creation.input_tokens',
+    'gen_ai.usage.cache_creation_input_tokens',
+    'gen_ai.usage.cache_write_input_tokens',
+    'gen_ai.usage.details.cache_write_tokens',
+    'gen_ai.usage.details.cache_creation_input_tokens',
+    'ai.usage.inputTokenDetails.cacheWriteTokens',
+  ],
+  reasoning: [
+    'llm.token_count.completion_details.reasoning',
+    'gen_ai.usage.reasoning.output_tokens',
+    'gen_ai.usage.reasoning_tokens',
+    'gen_ai.usage.output_details.reasoning_tokens',
+    'gen_ai.usage.details.reasoning_tokens',
+    'ai.usage.outputTokenDetails.reasoningTokens',
+    'ai.usage.reasoningTokens',
+  ],
+  cost: ['llm.cost.total'],
+};
+
+describe('the attribute names TraceRoot reads', () => {
+  const ours = _usageKeysForTesting();
+
+  for (const field of Object.keys(TRACEROOT_KEYS)) {
+    it(`reads ${field} from TraceRoot's names, in its order`, () => {
+      assert.deepEqual(ours[field], TRACEROOT_KEYS[field]);
+    });
+  }
+
+  it('reads a reported total here only', () => {
+    // TraceRoot stores input plus output as a call's total and reads no total of its own.
+    assert.deepEqual(ours['total'], ['llm.token_count.total']);
+    assert.deepEqual(Object.keys(ours).sort(), [...Object.keys(TRACEROOT_KEYS), 'total'].sort());
   });
 });
 

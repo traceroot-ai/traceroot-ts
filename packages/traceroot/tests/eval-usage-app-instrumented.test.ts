@@ -153,6 +153,21 @@ describe('a local run of an app with its own OpenTelemetry', () => {
     });
   }
 
+  for (const setup of ['a provider and a context manager', 'only a provider']) {
+    it(`leaves the app's tracing on when shutdown() ends a local run of an app with ${setup}`, async () => {
+      const { provider, exported } = appProvider();
+      trace.setGlobalTracerProvider(provider);
+      if (setup !== 'only a provider') context.setGlobalContextManager(new AppContextManager());
+      armLocalCapture(STUB_INTEGRATION);
+
+      await runLocally(async () => {});
+      await TraceRoot.shutdown();
+
+      trace.getTracer('app').startSpan('after shutdown').end();
+      assert.deepEqual(exported, ['after shutdown'], "the app's own tracing still works");
+    });
+  }
+
   it("sends none of the SDK's own integration spans to a provider the app registers", async () => {
     const { provider, exported } = appProvider();
     let processors: Array<Record<string, (trace: object) => Promise<void>>> = [];
