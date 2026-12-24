@@ -78,6 +78,55 @@ function loadInstrumentation(pkg: string, exportName: string): InstrumentationCt
   }
 }
 
+const isObject = (value: unknown): value is object =>
+  (typeof value === 'object' && value !== null) || typeof value === 'function';
+
+interface KeptInstrumentation {
+  instrumentation: InstrumentationWithManualPatch;
+  /** The modules this instance has patched through manuallyInstrument(), keyed by moduleKey(). */
+  patched: WeakSet<object>;
+}
+
+/**
+ * What identifies a module passed in instrumentModules: the object itself, except for Bedrock.
+ * Its instrumentation patches BedrockRuntimeClient and has no patch-once guard, and a handler
+ * that calls initialize() on every invocation may pass a new `{ BedrockRuntimeClient }` object
+ * each time, so Bedrock is identified by that class.
+ */
+function moduleKey(key: string, moduleRef: unknown): object | undefined {
+  const client =
+    key === 'bedrock' && isObject(moduleRef)
+      ? (moduleRef as { BedrockRuntimeClient?: unknown }).BedrockRuntimeClient
+      : undefined;
+  const id = isObject(client) ? client : moduleRef;
+  return isObject(id) ? id : undefined;
+}
+
+// One instrumentation per provider key for the life of the process, reused by every initialize().
+// The wrappers an instrumentation installs start their spans on that instance's tracer, and a
+// module is patched once: the require hook does not fire again for a module that is already
+// loaded, and the OpenAI, Anthropic and TypeSafe instrumentations skip a module that is already
+// patched. An instance built after shutdown() would never take over, so the wrappers would keep
+// starting spans on the shut-down provider, which drops them. registerInstrumentations() on the
+// kept instance points it at the current provider instead.
+const _instrumentations = new Map<string, KeptInstrumentation>();
+
+/** The instrumentation for a provider key, built on first use and reused after that. */
+function getInstrumentation(
+  key: string,
+  pkg: string,
+  exportName: string,
+): KeptInstrumentation | undefined {
+  let entry = _instrumentations.get(key);
+  if (!entry) {
+    const Ctor = loadInstrumentation(pkg, exportName);
+    if (!Ctor) return undefined;
+    entry = { instrumentation: new Ctor(), patched: new WeakSet<object>() };
+    _instrumentations.set(key, entry);
+  }
+  return entry;
+}
+
 /**
  * Wires OpenInference instrumentations based on the instrumentModules option:
  *
@@ -85,7 +134,8 @@ function loadInstrumentation(pkg: string, exportName: string): InstrumentationCt
  * - {}         -> no instrumentation
  * - { openAI } -> manual patch only the provided module refs
  *
- * Called once by TraceRoot.initialize().
+ * Called by every TraceRoot.initialize(), including one after shutdown(). Each instrumentation
+ * is built once and registered again on later calls, so it writes to the current provider.
  *
  * All OpenInference instrumentations are lazy-loaded via require() so that
  * missing peer dependencies don't crash initialization.
@@ -93,14 +143,16 @@ function loadInstrumentation(pkg: string, exportName: string): InstrumentationCt
 export function wireInstrumentations(
   instrumentModules: InitializeOptions['instrumentModules'],
 ): void {
+  // Rebuilt on every call, so it names only what this initialize() wired.
+  _instrumentedProviders.clear();
   if (instrumentModules === undefined) {
     // Auto-instrumentation via require-in-the-middle (CJS only).
     // ESM users must pass explicit module refs.
     const instrs: Instrumentation[] = [];
     for (const [key, [pkg, exportName]] of Object.entries(OPENINFERENCE_PACKAGES)) {
-      const Ctor = loadInstrumentation(pkg, exportName);
-      if (Ctor) {
-        instrs.push(new Ctor());
+      const entry = getInstrumentation(key, pkg, exportName);
+      if (entry) {
+        instrs.push(entry.instrumentation);
         _instrumentedProviders.add(key);
       }
     }
@@ -115,13 +167,18 @@ export function wireInstrumentations(
   for (const [key, [pkg, exportName]] of Object.entries(OPENINFERENCE_PACKAGES)) {
     const moduleRef = instrumentModules[key as keyof typeof OPENINFERENCE_PACKAGES];
     if (!moduleRef) continue;
-    const Ctor = loadInstrumentation(pkg, exportName);
-    if (!Ctor) {
+    const entry = getInstrumentation(key, pkg, exportName);
+    if (!entry) {
       throw new Error(`[traceroot] Failed to load ${pkg}. Install it: npm install ${pkg}`);
     }
-    const instr = new Ctor();
-    instrs.push(instr);
-    instr.manuallyInstrument(moduleRef);
+    instrs.push(entry.instrumentation);
+    // A module this instance already patched is not patched again: the Bedrock instrumentation
+    // has no patch-once guard and would wrap the client a second time.
+    const id = moduleKey(key, moduleRef);
+    if (!id || !entry.patched.has(id)) {
+      entry.instrumentation.manuallyInstrument(moduleRef);
+      if (id) entry.patched.add(id);
+    }
     _instrumentedProviders.add(key);
   }
 
