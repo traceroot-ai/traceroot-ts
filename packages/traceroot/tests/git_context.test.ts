@@ -240,6 +240,7 @@ describe('captureSourceLocation()', () => {
 describe('_relativePath()', () => {
   it('resolves POSIX and Windows backslash/drive-case paths to forward-slash relative paths', () => {
     assert.equal(_relativePath('/work/repo/src/app.ts', '/work/repo'), 'src/app.ts');
+    assert.equal(_relativePath('/src/app.ts', '/'), 'src/app.ts');
     assert.equal(
       _relativePath('c:\\Users\\me\\repo\\tests\\sub\\x.ts', 'C:/Users/me/repo'),
       'tests/sub/x.ts',

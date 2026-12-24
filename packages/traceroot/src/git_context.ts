@@ -35,8 +35,8 @@ export function _relativePath(
 ): string | undefined {
   if (!gitRoot) return undefined;
   const normFile = filepath.replace(/\\/g, '/');
-  const normRoot = gitRoot.replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!normRoot) return undefined;
+  const rawRoot = gitRoot.replace(/\\/g, '/');
+  const normRoot = /^\/+$/.test(rawRoot) ? '' : rawRoot.replace(/\/+$/, '');
 
   // Compare case-insensitively for Windows drive paths (git prints C:/..., V8 frames may use c:\...).
   const fold = /^[A-Za-z]:(?:\/|$)/.test(normRoot) || /^[A-Za-z]:\//.test(normFile);
