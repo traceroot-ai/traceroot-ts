@@ -626,8 +626,13 @@ function writeEvalFile(name: string, src: string): string {
 
 /** A copy of a dataset snapshot with one case's metadata edited: its `revision` field is still the
  *  original's. The task also changes the cases it is given into something that can't be hashed. */
-const EDITED_SNAPSHOT_SRC = `
+const editedCasesSrc = (dataset: string) => `
 import { Dataset, Evaluation } from '${EVAL_IMPORT}';
+class Edited extends Dataset {
+  *[Symbol.iterator]() {
+    yield* cases;
+  }
+}
 const data = new Dataset('edited');
 for (const id of ['a', 'b']) data.add({ id }, { id, metadata: { team: 'billing' } });
 export const snapshot = data.snapshot();
@@ -635,36 +640,43 @@ const cases = snapshot.cases.map((c) => ({ ...c, input: { ...(c.input as any) } 
 cases[0].metadata = { team: 'routing' };
 export const edited = new Evaluation({
   name: 'edited',
-  dataset: { ...snapshot, cases },
+  dataset: ${dataset},
   task: (x: any) => ((x.seen = BigInt(1)), x.id),
   scorers: [() => 1],
   maxConcurrency: 1,
 });
 `;
 
-describe('runner: the dataset revision of an edited snapshot copy', () => {
-  it('is the same for a cancelled run as for a finished one', async () => {
-    const run = async (name: string, cancel: boolean) => {
-      const file = writeEvalFile(name, EDITED_SNAPSHOT_SRC);
-      const events: Record<string, any>[] = [];
-      const controller = new AbortController();
-      const emitter = new Emitter((line) => {
-        events.push(JSON.parse(line));
-        if (cancel && events.at(-1)!.type === 'case_completed') controller.abort();
-      });
-      await runSuite([file], { out_dir: join(dir, 'runs') }, emitter, controller.signal);
-      const done = only(events, 'evaluation_completed');
-      const { snapshot } = await import(pathToFileURL(file).href);
-      return { status: done.status, ...readRun(done.artifact.run).dataset, snapshot };
-    };
-    const finished = await run('finished_eval.ts', false);
-    const cancelled = await run('cancelled_eval.ts', true);
-    assert.deepEqual([finished.status, cancelled.status], ['completed', 'incomplete']);
-    assert.deepEqual([finished.case_count, cancelled.case_count], [2, 1]);
-    assert.match(finished.revision, /^rev_[0-9a-f]{16}$/);
-    assert.notEqual(finished.revision, finished.snapshot.revision);
-    assert.equal(cancelled.revision, finished.revision);
-  });
+describe('runner: the dataset revision of edited cases', () => {
+  for (const [what, dataset] of [
+    ['a snapshot copy', '{ ...snapshot, cases }'],
+    ['a Dataset subclass', "new Edited('edited')"],
+  ]) {
+    it(`is the same for a cancelled run as for a finished one, from ${what}`, async () => {
+      const run = async (cancel: boolean) => {
+        const name = `${cancel ? 'cancelled' : 'finished'}_${what.replaceAll(' ', '_')}_eval.ts`;
+        const file = writeEvalFile(name, editedCasesSrc(dataset));
+        const events: Record<string, any>[] = [];
+        const controller = new AbortController();
+        const emitter = new Emitter((line) => {
+          events.push(JSON.parse(line));
+          if (cancel && events.at(-1)!.type === 'case_completed') controller.abort();
+        });
+        await runSuite([file], { out_dir: join(dir, 'runs') }, emitter, controller.signal);
+        const done = only(events, 'evaluation_completed');
+        const { edited } = await import(pathToFileURL(file).href);
+        const stated = edited.dataset.revision ?? edited.dataset.snapshot().revision;
+        return { status: done.status, ...readRun(done.artifact.run).dataset, stated };
+      };
+      const finished = await run(false);
+      const cancelled = await run(true);
+      assert.deepEqual([finished.status, cancelled.status], ['completed', 'incomplete']);
+      assert.deepEqual([finished.case_count, cancelled.case_count], [2, 1]);
+      assert.match(finished.revision, /^rev_[0-9a-f]{16}$/);
+      assert.notEqual(finished.revision, finished.stated);
+      assert.equal(cancelled.revision, finished.revision);
+    });
+  }
 });
 
 describe('runner: scorer policy and ownership in the run file', () => {
@@ -948,6 +960,8 @@ describe("runner: a scorer policy JSON can't hold", () => {
       'a Promise': Promise.resolve('strict'),
       'a symbol key': { [Symbol('tone')]: 'strict' },
       'an array with a named property': named,
+      'an array property named like an index': Object.assign(['x'], { '01': 'strict' }),
+      'an array property past the last index': Object.assign(['x'], { '4294967295': 'strict' }),
       'a property that is not enumerable': hidden,
       'an inherited property': Object.create({ content: 'strict' }),
       'a class instance': new PrivateMessage('strict'),

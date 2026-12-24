@@ -277,6 +277,46 @@ describe('the revision recorded for a DatasetSnapshot', () => {
     assert.equal(await recorded(copy, (c) => c.id !== snapshot.cases[0].id), revision);
   });
 
+  it('is the hash of the cases the run loads when a Dataset subclass gives others', async () => {
+    /** Adds a default to each case it gives, which its snapshot() doesn't know of. */
+    class WithDefaults extends Dataset {
+      constructor(readonly queue: string) {
+        super('tickets');
+        this.add('I forgot my password.');
+      }
+      override *[Symbol.iterator](): Iterator<EvalCase> {
+        for (const c of this.cases()) yield { ...c, metadata: { queue: this.queue } };
+      }
+    }
+    const account = new WithDefaults('account');
+    const billing = new WithDefaults('billing');
+    assert.equal(account.snapshot().revision, billing.snapshot().revision);
+    assert.notEqual(await recorded(account), await recorded(billing));
+
+    /** Keeps its first snapshot, whatever it holds later. */
+    class Cached extends Dataset {
+      private first?: DatasetSnapshot;
+      override snapshot(): DatasetSnapshot {
+        return (this.first ??= super.snapshot());
+      }
+    }
+    const cached = new Cached('tickets');
+    const { id } = cached.add('I forgot my password.', { metadata: { queue: 'account' } });
+    const before = await recorded(cached);
+    assert.equal(before, cached.snapshot().revision);
+    cached.update(id!, { metadata: { queue: 'billing' } });
+    assert.notEqual(await recorded(cached), before);
+  });
+
+  it('is the hash of the cases as select leaves them', async () => {
+    const snapshot = { ...tickets().snapshot(), cases: [{ input: 'hi', metadata: { n: 1 } }] };
+    const edit = (c: EvalCase) => {
+      c.metadata = { n: 2 };
+      return true;
+    };
+    assert.notEqual(await recorded(snapshot, edit), await recorded(snapshot));
+  });
+
   it('fails before any case runs when the cases of a copy have no hash', async () => {
     const copy = edited(tickets().snapshot(), { tokens: 10n });
     const transport = new FakeTransport();
@@ -284,7 +324,7 @@ describe('the revision recorded for a DatasetSnapshot', () => {
     const task = () => (ran += 1);
     await assert.rejects(
       evaluate({ name: 'r', dataset: copy, task, scorers: [exact], transport }),
-      /cases of the dataset snapshot have no revision: .*'bigint' is not JSON-serializable/,
+      /the dataset's cases have no revision: .*'bigint' is not JSON-serializable/,
     );
     assert.equal(ran, 0);
     assert.deepEqual(transport.calls, []);

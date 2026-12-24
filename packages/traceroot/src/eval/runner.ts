@@ -393,10 +393,23 @@ function safePayload(value: unknown): unknown {
   }
 }
 
+/** `safePayload` for a value the run file holds. That file is indented, and writing JSON indented
+ *  takes more of the stack than writing it compact: so a value nested so deep that only the compact
+ *  form can be written is marked too, tried as deep in the file as any of these values is. */
+function safeInRunFile(value: unknown): unknown {
+  const safe = safePayload(value);
+  try {
+    JSON.stringify({ scorer_specs: [{ metadata: safe }] }, null, 2);
+    return safe;
+  } catch (exc) {
+    return { unserializable: true, reason: fmt(exc) };
+  }
+}
+
 /** Each field of an object made safe on its own, so one JSON can't hold doesn't take the rest. */
 function safeFields(
   value: object,
-  safe: (value: unknown, field: string) => unknown = safePayload,
+  safe: (value: unknown, field: string) => unknown = safeInRunFile,
 ): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, safe(v, k)]));
 }
@@ -417,7 +430,11 @@ function leftOut(value: unknown): string | null {
   const lost = Reflect.ownKeys(value).find((key) => {
     const { enumerable } = Object.getOwnPropertyDescriptor(value, key)!;
     if (typeof key === 'symbol') return enumerable; // one that isn't enumerable is a library's own
-    if (array) return key !== 'length' && !/^\d+$/.test(key);
+    if (Array.isArray(value)) {
+      // JSON writes the items only, and not a property named like a number, such as `01`.
+      const item = /^(0|[1-9]\d*)$/.test(key) && Number(key) < value.length;
+      return key !== 'length' && !item;
+    }
     return !enumerable || POLICY_TAGS.includes(key);
   });
   return lost === undefined ? null : `its ${String(lost)} property`;
@@ -462,7 +479,7 @@ function safePolicy(value: unknown): unknown {
  *  decide what it gives, so they go through `safePolicy`. */
 function safeSpec(spec: ScorerSpec): Record<string, unknown> {
   return safeFields(spec, (value, field) =>
-    field === 'metadata' || field === 'description' ? safePayload(value) : safePolicy(value),
+    field === 'metadata' || field === 'description' ? safeInRunFile(value) : safePolicy(value),
   );
 }
 
@@ -847,14 +864,14 @@ function partialResult(
   let revision = 'rev_partial';
   let versionId: string | null = null;
   if (data instanceof Dataset) {
-    const snap = data.snapshot();
-    datasetId = snap.datasetId;
-    revision = snap.revision;
+    datasetId = data.datasetId;
+    // The engine's, as for a finished run: a subclass can give cases its snapshot() doesn't hold.
+    revision = run?.datasetRevision ?? data.snapshot().revision;
     versionId = data.datasetVersionId ?? null;
   } else if (isDatasetSnapshot(data)) {
     // A snapshot carries its own identity — preserve it so a cancelled run over a snapshot stays
     // associated with the right dataset version instead of degrading to ds_inline/rev_partial.
-    // Its revision is the engine's, as for a finished run: a copy's own field can be another's.
+    // Its revision is the engine's too: a copy's own field can be another's.
     datasetId = data.datasetId;
     revision = run?.datasetRevision ?? revision;
     versionId = data.baseVersionId ?? null;

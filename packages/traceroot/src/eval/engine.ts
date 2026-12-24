@@ -191,14 +191,15 @@ export function isDatasetSnapshot(data: unknown): data is DatasetSnapshot {
   );
 }
 
-/** The revision of the cases a snapshot holds. A snapshot is a plain object, so a copy can hold
- *  other cases under the original's `revision`: the field isn't read, and the cases are hashed as
- *  `Dataset.snapshot()` hashes them, which gives an unedited snapshot the revision it states. */
-function revisionOf(snapshot: DatasetSnapshot): string {
+/** The revision of the cases a run loaded from a Dataset or a snapshot, hashed as
+ *  `Dataset.snapshot()` hashes them. What the dataset states isn't read, since it can be about other
+ *  cases: a snapshot is a plain object whose copy keeps the original's `revision`, and a subclass of
+ *  Dataset can give cases its `snapshot()` doesn't hold. */
+function revisionOf(loaded: EvalCase[]): string {
   try {
-    return contentRevision(snapshot.cases);
+    return contentRevision(loaded);
   } catch (err) {
-    throw new Error(`the cases of the dataset snapshot have no revision: ${fmtError(err)}`);
+    throw new Error(`the dataset's cases have no revision: ${fmtError(err)}`);
   }
 }
 
@@ -805,18 +806,15 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     throw new Error("'maxConcurrency' must be a positive integer");
   }
 
-  let cases = normalizeData(data);
-  if (options.select) cases = cases.filter(options.select);
+  const loaded = normalizeData(data);
+  const cases = options.select ? loaded.filter(options.select) : loaded;
   if (cases.length === 0) throw new Error('evaluate() requires at least one case to run');
 
   const snapshot = isDatasetSnapshot(data) ? data : null;
   const datasetName = data instanceof Dataset ? data.name : (snapshot?.name ?? INLINE_DATASET);
+  // Of every case loaded, whatever `select` keeps.
   const snapshotRevision =
-    data instanceof Dataset
-      ? data.snapshot().revision
-      : snapshot !== null
-        ? revisionOf(snapshot)
-        : `local-${cases.length}`;
+    data instanceof Dataset || snapshot !== null ? revisionOf(loaded) : `local-${cases.length}`;
   // A run is not identified by which SDK produced it, so no SDK-language identity is reported.
   // But git/CI provenance (commit/branch/dirty, CI build) is NON-IDENTITY reproducibility
   // metadata — it rides the wire as free-form run metadata (user keys win on conflict), so the
