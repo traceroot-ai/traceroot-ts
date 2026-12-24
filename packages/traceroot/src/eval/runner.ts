@@ -735,18 +735,28 @@ async function runOne(
   if (closeFailure) throw closeFailure;
 }
 
-/** The write error of a run TraceRoot didn't close, saying so too: its message gains the close
- *  failure's, which becomes its `cause`. Parity with Python's `raise … from`. */
+/** Reports the failed write of a run TraceRoot didn't close: the write error's name, message and
+ *  `code`, with the close failure's message added and the close failure as `cause` (parity with
+ *  Python's `raise … from`). It's a new error, because the write error can be anything a score's
+ *  `toJSON` throws, and a frozen error or a DOMException doesn't take another message. */
 function alsoUnfinalized(writeError: unknown, closeFailure: EvalCompletionError): Error {
-  const err = writeError instanceof Error ? writeError : new Error(String(writeError));
-  err.message += `; the run also couldn't be finalized on TraceRoot: ${closeFailure.message}`;
-  Object.defineProperty(err, 'cause', {
-    value: closeFailure,
-    writable: true,
-    configurable: true,
-    enumerable: false,
-  });
-  return err;
+  const report = (message: string): NodeJS.ErrnoException =>
+    new Error(
+      `${message}; the run also couldn't be finalized on TraceRoot: ${closeFailure.message}`,
+      { cause: closeFailure },
+    );
+  try {
+    if (writeError instanceof Error) {
+      const { name, message, code } = writeError as NodeJS.ErrnoException;
+      const err = report(message);
+      err.name = `${name}`;
+      if (code !== undefined) err.code = code;
+      return err;
+    }
+  } catch {
+    /* it can't be read: fmt says so */
+  }
+  return report(fmt(writeError));
 }
 
 function partialResult(
@@ -799,7 +809,12 @@ function artifactPaths(options: RunnerOptions, localRunId: string): [string, str
 }
 
 function fmt(exc: unknown): string {
-  return exc instanceof Error ? `${exc.name}: ${exc.message}` : String(exc);
+  try {
+    return exc instanceof Error ? `${exc.name}: ${exc.message}` : String(exc);
+  } catch {
+    // User code can throw a value that raises when read, and reporting it mustn't raise too.
+    return "an error that can't be read";
+  }
 }
 
 /** Drain the span exporter before the process goes away. A no-op in local-only mode (export

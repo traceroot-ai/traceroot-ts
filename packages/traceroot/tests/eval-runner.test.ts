@@ -380,7 +380,7 @@ describe('runner: a run whose close fails after every case ran', () => {
     assert.deepEqual(rest, []);
     assert.ok(!('local_run_id' in fatal));
 
-    // The error is the write error itself, caused by the close failure.
+    // The error thrown keeps the write error's code, and is caused by the close failure.
     const file = join(dir, 'closing_write_eval.ts');
     writeFileSync(file, src);
     const err = await runSuite([file], options, new Emitter(() => {})).then(
@@ -392,6 +392,70 @@ describe('runner: a run whose close fails after every case ran', () => {
     assert.equal(err.cause.message, unfinalized);
     assert.ok(!Object.keys(err).includes('cause'));
   });
+
+  // A score's own toJSON can throw anything while the run is written, and most of these can't take
+  // another message. Each is reported in full beside the close failure, and left as it was thrown.
+  const THROWN: Array<{ what: string; source: string; reported: string; code?: unknown }> = [
+    { what: 'an error', source: `new RangeError('boom')`, reported: 'RangeError: boom' },
+    {
+      what: 'a frozen error',
+      source: `Object.freeze(Object.assign(new TypeError('boom'), { code: 'E_BOOM' }))`,
+      reported: 'TypeError: boom',
+      code: 'E_BOOM',
+    },
+    {
+      what: 'an error with a read-only message',
+      source: `Object.defineProperty(new Error(), 'message', { value: 'boom' })`,
+      reported: 'Error: boom',
+    },
+    {
+      what: 'a DOMException',
+      source: `new DOMException('boom', 'InvalidCharacterError')`,
+      reported: 'InvalidCharacterError: boom',
+      code: 5,
+    },
+    { what: 'a string', source: `'boom'`, reported: 'Error: boom' },
+    {
+      what: 'an error whose message raises',
+      source: `Object.defineProperty(new Error(), 'message', { get() { throw new Error('no'); } })`,
+      reported: "Error: an error that can't be read",
+    },
+    {
+      what: 'an object with no string form',
+      source: `Object.create(null)`,
+      reported: "Error: an error that can't be read",
+    },
+  ];
+  for (const { what, source, reported, code } of THROWN) {
+    it(`reports both failures when the write throws ${what}`, async () => {
+      const src = closingEval({ data: 'dataset', closeFails: true }).replace(
+        '    return 0.9;',
+        `    return { name: 'quality', value: 0.9, comment: UNWRITABLE };`,
+      ).concat(`export const thrown: any = ${source};
+const UNWRITABLE: any = { toJSON() { throw thrown; } };
+`);
+      const unfinalized = CLOSE_FAILED.replace(/^EvalCompletionError: /, '');
+      const options = { reporting: true, out_dir: join(dir, 'runs') };
+      const { events } = await runMain(src, options);
+      assert.deepEqual(lifecycle(events), ['hello', 'evaluation_started', 'fatal']);
+      const fatal = only(events, 'fatal');
+      assert.equal(fatal.kind, 'harness_error');
+      assert.equal(fatal.message, reported + ALSO_UNFINALIZED + unfinalized);
+
+      const file = join(dir, 'closing_throws_eval.ts');
+      writeFileSync(file, src);
+      const err = await runSuite([file], options, new Emitter(() => {})).then(
+        () => null,
+        (e) => e,
+      );
+      assert.equal(err.code, code);
+      assert.ok(err.cause instanceof EvalCompletionError);
+      const { thrown } = await import(pathToFileURL(file).href);
+      assert.notEqual(err, thrown);
+      if (what === 'an error')
+        assert.deepEqual([thrown.message, thrown.cause], ['boom', undefined]);
+    });
+  }
 
   it('a run that fails to register keeps nothing and names no run', async () => {
     const out = join(dir, 'runs');
