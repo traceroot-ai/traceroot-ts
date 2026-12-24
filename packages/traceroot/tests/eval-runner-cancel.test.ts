@@ -274,6 +274,11 @@ describe('Ctrl+C while a case is stalled', () => {
         assert.equal(run.is_final, false);
         assert.deepEqual(runIds, ['a', 'b', 'c']);
         assert.deepEqual(caseIds, ['a', 'b', 'c']);
+        // A cancelled run is saved from the cases it collected, which carry no scorer ownership
+        // or policy; the file still says which SDK wrote it.
+        assert.equal(run.emitted_metrics, null);
+        assert.equal(run.scorer_specs, null);
+        assert.equal(run.sdk_language, 'typescript');
       } finally {
         stop(runner);
       }

@@ -18,7 +18,15 @@ import { context, ROOT_CONTEXT } from '@opentelemetry/api';
 import { suppressTracing, unsuppressTracing } from '@opentelemetry/core';
 import { runAsEval } from '../local-eval';
 import { evalTracer } from './tracer';
-import { Dataset, DatasetSnapshot, DeferredScore, EvalCase, Score, ScorerContext } from './types';
+import {
+  contentRevision,
+  Dataset,
+  DatasetSnapshot,
+  DeferredScore,
+  EvalCase,
+  Score,
+  ScorerContext,
+} from './types';
 import {
   EvalItemResult,
   EvalRunResult,
@@ -181,6 +189,18 @@ export function isDatasetSnapshot(data: unknown): data is DatasetSnapshot {
     Array.isArray((data as DatasetSnapshot).cases) &&
     typeof (data as DatasetSnapshot).revision === 'string'
   );
+}
+
+/** The revision of the cases a run loaded from a Dataset or a snapshot, hashed as
+ *  `Dataset.snapshot()` hashes them. What the dataset states isn't read, since it can be about other
+ *  cases: a snapshot is a plain object whose copy keeps the original's `revision`, and a subclass of
+ *  Dataset can give cases its `snapshot()` doesn't hold. */
+function revisionOf(loaded: EvalCase[]): string {
+  try {
+    return contentRevision(loaded);
+  } catch (err) {
+    throw new Error(`the dataset's cases have no revision: ${fmtError(err)}`);
+  }
 }
 
 function normalizeData(data: Dataset | DatasetSnapshot | EvalCase[]): EvalCase[] {
@@ -376,6 +396,8 @@ export class CancelledError extends Error {
   localRunId?: string;
   runId?: string | null;
   uploadState?: UploadState;
+  /** The dataset revision a finished run would have recorded. */
+  datasetRevision?: string;
   /** Set only when finalizing the cancelled run ALSO failed, or wasn't acknowledged within
    *  {@link CANCEL_SAVE_MS} — the cancellation stays the error, the finalization failure rides
    *  along (the run may still be 'running' on the platform). */
@@ -784,18 +806,15 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     throw new Error("'maxConcurrency' must be a positive integer");
   }
 
-  let cases = normalizeData(data);
-  if (options.select) cases = cases.filter(options.select);
+  const loaded = normalizeData(data);
+  const cases = options.select ? loaded.filter(options.select) : loaded;
   if (cases.length === 0) throw new Error('evaluate() requires at least one case to run');
 
-  // A snapshot already IS the immutable description of what ran, so its own name/revision are
-  // reported verbatim rather than re-derived (Python: _to_snapshot returns `data` unchanged).
   const snapshot = isDatasetSnapshot(data) ? data : null;
   const datasetName = data instanceof Dataset ? data.name : (snapshot?.name ?? INLINE_DATASET);
+  // Of every case loaded, whatever `select` keeps.
   const snapshotRevision =
-    data instanceof Dataset
-      ? data.snapshot().revision
-      : (snapshot?.revision ?? `local-${cases.length}`);
+    data instanceof Dataset || snapshot !== null ? revisionOf(loaded) : `local-${cases.length}`;
   // A run is not identified by which SDK produced it, so no SDK-language identity is reported.
   // But git/CI provenance (commit/branch/dirty, CI build) is NON-IDENTITY reproducibility
   // metadata — it rides the wire as free-form run metadata (user keys win on conflict), so the
@@ -1103,6 +1122,7 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     err.localRunId = localRunId;
     err.runId = active.runId ?? null;
     err.uploadState = uploadState;
+    err.datasetRevision = snapshotRevision;
     // Undefined unless closing the run failed or wasn't acknowledged in time (closeConfirmed is
     // then false): the run may still be 'running' on the platform, and that is worth handing back
     // with the cancellation.

@@ -94,6 +94,13 @@ function restoreScoreValue(value: unknown): number | string | boolean {
   ) as number | string | boolean;
 }
 
+/** A runner file's scorer spec. The runner writes a threshold JSON has no number for as
+ *  `{ $number: "NaN" }`; read back as that number, it gives the verdicts it gave. */
+function specFromRunner(spec: any): ScorerSpec {
+  const text = spec?.threshold?.$number;
+  return text === undefined ? spec : { ...spec, threshold: Number(text) };
+}
+
 function scoreToJSON(s: Score): Record<string, unknown> {
   return {
     name: s.name,
@@ -429,6 +436,10 @@ export class EvalRunResult {
         : null,
       runId: d.run_id ?? null,
       metadata: d.metadata ?? null,
+      // The runner writes these as save() does, so a run loaded from its file re-uploads with its
+      // policy and ownership. Null for a file written before they were recorded.
+      scorerSpecs: d.scorer_specs?.map(specFromRunner) ?? null,
+      emittedMetrics: d.emitted_metrics ?? null,
     });
   }
 

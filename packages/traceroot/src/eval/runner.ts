@@ -28,6 +28,7 @@ import { SDK_VERSION } from '../processor';
 import { TraceRoot } from '../traceroot';
 import { Evaluation } from './evaluation';
 import { newRunId } from './ids';
+import { isPlainObject } from './canonical';
 import { Dataset, DatasetSnapshot, EvalCase, Score } from './types';
 import {
   EvalItemResult,
@@ -392,6 +393,96 @@ function safePayload(value: unknown): unknown {
   }
 }
 
+/** `safePayload` for a value the run file holds. That file is indented, and writing JSON indented
+ *  takes more of the stack than writing it compact: so a value nested so deep that only the compact
+ *  form can be written is marked too, tried as deep in the file as any of these values is. */
+function safeInRunFile(value: unknown): unknown {
+  const safe = safePayload(value);
+  try {
+    JSON.stringify({ scorer_specs: [{ metadata: safe }] }, null, 2);
+    return safe;
+  } catch (exc) {
+    return { unserializable: true, reason: fmt(exc) };
+  }
+}
+
+/** Each field of an object made safe on its own, so one JSON can't hold doesn't take the rest. */
+function safeFields(
+  value: object,
+  safe: (value: unknown, field: string) => unknown = safeInRunFile,
+): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, safe(v, k)]));
+}
+
+/** The keys `safePolicy` writes a value under when JSON has no form for it. */
+const POLICY_TAGS = ['$bigint', '$number', '$cycle'];
+
+/** What JSON would leave out of `value` without saying so, or null when it writes all of it. A class
+ *  instance can hold private fields nothing can see, so only plain objects and arrays are read. */
+function leftOut(value: unknown): string | null {
+  if (typeof value === 'function' || typeof value === 'symbol') return `a ${typeof value}`;
+  if (typeof value !== 'object' || value === null) return null;
+  const array = Array.isArray(value);
+  const prototype = Object.getPrototypeOf(value);
+  if (array ? prototype !== Array.prototype : !isPlainObject(value)) {
+    return `an instance of ${prototype.constructor?.name}`;
+  }
+  const lost = Reflect.ownKeys(value).find((key) => {
+    const { enumerable } = Object.getOwnPropertyDescriptor(value, key)!;
+    if (typeof key === 'symbol') return enumerable; // one that isn't enumerable is a library's own
+    if (Array.isArray(value)) {
+      // JSON writes the items only, and not a property named like a number, such as `01`.
+      const item = /^(0|[1-9]\d*)$/.test(key) && Number(key) < value.length;
+      return key !== 'length' && !item;
+    }
+    return !enumerable || POLICY_TAGS.includes(key);
+  });
+  return lost === undefined ? null : `its ${String(lost)} property`;
+}
+
+/**
+ * Reduce one policy field of a scorer spec to something JSON can hold. `traceroot evals run --gate`
+ * compares these fields between two runs, so two different values must never be written as the same
+ * one, as a marker in place of the whole field would. What JSON can hold is written as it is (an
+ * object with a `toJSON` as what that returns), and the field is kept around a value it can't:
+ * - a BigInt or a non-finite number shows its value: `{ $bigint: "1" }`, `{ $number: "NaN" }`;
+ * - a reference cycle shows how many levels up it leads: `{ $cycle: 1 }`;
+ * - anything whose content can't be shown whole (a function, a Map, a class instance) is the
+ *   `unserializable` marker, which the gate refuses. So is a field that raises when it's read.
+ */
+function safePolicy(value: unknown): unknown {
+  // The objects around the value being written, outermost first. JSON.stringify calls `encode` on
+  // the object holding the value: what is below that one on the path is already written.
+  const path: unknown[] = [];
+  function encode(this: unknown, _key: string, v: unknown): unknown {
+    while (path.length > 0 && path[path.length - 1] !== this) path.pop();
+    let written = v;
+    if (typeof v === 'bigint') written = { $bigint: String(v) };
+    else if (typeof v === 'number' && !Number.isFinite(v)) written = { $number: String(v) };
+    else if (path.includes(v)) written = { $cycle: path.length - path.indexOf(v) };
+    else {
+      const lost = leftOut(v);
+      if (lost !== null) written = { unserializable: true, reason: `JSON can't hold ${lost}` };
+    }
+    if (typeof written === 'object' && written !== null) path.push(written);
+    return written;
+  }
+  try {
+    const serialized = JSON.stringify(value, encode);
+    return serialized === undefined ? undefined : JSON.parse(serialized);
+  } catch (exc) {
+    return { unserializable: true, reason: fmt(exc) };
+  }
+}
+
+/** A scorer spec made safe field by field. All but the two fields that only describe the scorer
+ *  decide what it gives, so they go through `safePolicy`. */
+function safeSpec(spec: ScorerSpec): Record<string, unknown> {
+  return safeFields(spec, (value, field) =>
+    field === 'metadata' || field === 'description' ? safeInRunFile(value) : safePolicy(value),
+  );
+}
+
 /**
  * Bound one payload to `limit` bytes (parity with Python `_truncate`). Over-limit values
  * become an explicit `{ truncated, preview }` marker so a consumer never mistakes a cap
@@ -459,6 +550,9 @@ export function writeArtifacts(
     local_run_id: result.localRunId,
     run_id: result.runId,
     created_at: o.createdAt ?? nowIso(),
+    // The SDK that wrote the run: the same version the `hello` event names.
+    sdk_language: 'typescript',
+    sdk_version: SDK_VERSION,
     evaluation_name: result.name,
     status: o.status,
     candidate_version: o.candidateVersion,
@@ -473,10 +567,22 @@ export function writeArtifacts(
           case_count: result.dataset.caseCount,
         }
       : null,
+    // User data, like a case payload: a key holding a BigInt or a cycle becomes a marker, and the
+    // others, git and CI provenance included, are kept.
+    metadata: result.metadata && safeFields(result.metadata),
     scorers: Object.keys(result.scoreSummary).map((n) => ({
       name: n,
       version: versions[n] ?? null,
     })),
+    // The declared policy and the scorer -> emitted-metric ownership, as save() writes them: a run
+    // loaded back from this file re-uploads with both, and a comparison can tell which scorer owns
+    // each metric. Ownership is the engine's own record, never rebuilt from names: a scorer that
+    // ran and emitted nothing maps to [], and a run in which no scorer ran is {}. A cancelled run,
+    // saved from the cases it collected, has neither (null). A policy value JSON can't hold is shown
+    // in a form of its own (see safePolicy), so a comparison still sees it change; a spec's metadata
+    // or description becomes a marker, as a payload does.
+    scorer_specs: result.scorerSpecs?.map(safeSpec) ?? null,
+    emitted_metrics: result.emittedMetrics,
     counts: counts(result),
     scores: Object.fromEntries(Object.entries(result.scoreSummary).map(([k, v]) => [k, { ...v }])),
     upload: {
@@ -653,6 +759,7 @@ async function runOne(
         localRunId: ce?.localRunId,
         runId: ce?.runId,
         uploadState: ce?.uploadState,
+        datasetRevision: ce?.datasetRevision,
       });
     } else if (err instanceof EvalCompletionError && err.result !== undefined) {
       // The engine's own finished run (its dataset ref, counts and scores), not one rebuilt from
@@ -745,22 +852,28 @@ function partialResult(
   evaluation: Evaluation,
   collected: EvalItemResult[],
   candidateVersion: string | null,
-  run?: { localRunId?: string; runId?: string | null; uploadState?: UploadState },
+  run?: {
+    localRunId?: string;
+    runId?: string | null;
+    uploadState?: UploadState;
+    datasetRevision?: string;
+  },
 ): EvalRunResult {
   const data = evaluation.dataset;
   let datasetId = 'ds_inline';
   let revision = 'rev_partial';
   let versionId: string | null = null;
   if (data instanceof Dataset) {
-    const snap = data.snapshot();
-    datasetId = snap.datasetId;
-    revision = snap.revision;
+    datasetId = data.datasetId;
+    // The engine's, as for a finished run: a subclass can give cases its snapshot() doesn't hold.
+    revision = run?.datasetRevision ?? data.snapshot().revision;
     versionId = data.datasetVersionId ?? null;
   } else if (isDatasetSnapshot(data)) {
     // A snapshot carries its own identity — preserve it so a cancelled run over a snapshot stays
     // associated with the right dataset version instead of degrading to ds_inline/rev_partial.
+    // Its revision is the engine's too: a copy's own field can be another's.
     datasetId = data.datasetId;
-    revision = data.revision;
+    revision = run?.datasetRevision ?? revision;
     versionId = data.baseVersionId ?? null;
   }
   const dataset: RunDatasetRef = {
