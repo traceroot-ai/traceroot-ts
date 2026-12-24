@@ -36,7 +36,8 @@ export class EvalCompletionError extends Error {
   /** The run that couldn't be closed. It holds every case's input and output, so it isn't kept on
    *  the error itself: `JSON.stringify(err)`, `console.log(err)`, `console.log('%o', err)`,
    *  `util.inspect(err, { showHidden: true })` and a copy of the error's own properties all leave
-   *  it out. Read it as `err.result`. */
+   *  it out; `util.inspect` with both `showHidden` and `getters: true` prints it. Read it as
+   *  `err.result`. */
   get result(): EvalRunResult | undefined {
     return handedBack.get(this);
   }
