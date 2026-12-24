@@ -789,8 +789,8 @@ async function runOne(
     status,
     created_at: createdAt,
     local_run_id: result.localRunId,
-    // The TraceRoot run id once the run was uploaded: a run TraceRoot didn't close wasn't, though
-    // its file keeps the id it registered under.
+    // Null when every case ran but TraceRoot failed to confirm closing the run, which the `fatal`
+    // event then reports. The run's file keeps the id it registered under.
     run_id: closeFailure ? null : result.runId,
     dataset: {
       dataset_id: result.dataset?.datasetId ?? null,
