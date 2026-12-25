@@ -14,6 +14,7 @@ import {
   OI_TRACE_SESSION_ID,
   TOOL_NAME,
 } from './constants';
+import { getIntegrationTracer } from './integration-tracer';
 import { SDK_VERSION } from './processor';
 import { forcedTraceRootContext } from './trace-id';
 import type { PiCodingAgentInstrumentation } from './types';
@@ -773,7 +774,7 @@ export function instrumentPiCodingAgent(sdk: unknown, config?: PiInstrumentation
   // Re-resolve the globally-registered provider on each span-open.
   const tracer: Pick<Tracer, 'startSpan'> = {
     startSpan: (name, options, ctx) =>
-      trace.getTracer(TRACER_NAME, SDK_VERSION).startSpan(name, options, ctx),
+      getIntegrationTracer(TRACER_NAME, SDK_VERSION).startSpan(name, options, ctx),
   };
 
   const subscribedSessions = new WeakSet<AgentSessionInstance>();

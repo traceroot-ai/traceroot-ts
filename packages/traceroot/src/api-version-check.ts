@@ -17,8 +17,7 @@ const minor = (version: string): number => Number(version.split('.')[1]);
 
 /**
  * A package manager may install a second, older copy of @opentelemetry/api for this package when the project asks for
- * 1.10. The newer copy ignores a tracer registered through the older one, so spans made through it
- * are lost. Say so once.
+ * 1.10. If the two copies do not share a tracer provider, external spans can be lost. Say so once.
  *
  * This only reads version numbers, from this package's own install folder. It must never load the
  * other copy or look in the current folder: a tool may be started inside an untrusted project.
@@ -39,7 +38,7 @@ export function warnAboutNewerApi(ownPackage = resolve(__dirname, '..')): void {
   _hasWarned = true;
   console.warn(
     `[traceroot] This project installs @opentelemetry/api ${projects}, but TraceRoot works with ${ours}. ` +
-      "Spans made outside TraceRoot's own functions, for example by OpenAI or the AI SDK, will be " +
+      "Spans made outside TraceRoot's own functions, for example by OpenAI or the AI SDK, may be " +
       `missing. With npm, run: npm install @opentelemetry/api@${ours} ` +
       '(npm only: with Yarn 1, pinning that version loses every span)',
   );
