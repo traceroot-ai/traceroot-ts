@@ -12,10 +12,7 @@ import {
 import { isTracingSuppressed, suppressTracing } from '@opentelemetry/core';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { AlwaysOnSampler, NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
-import {
-  OpenInferenceBatchSpanProcessor,
-  OpenInferenceSimpleSpanProcessor,
-} from '@arizeai/openinference-vercel';
+import { createVercelSpanProcessor } from './vercel-span-processors';
 import { InitializeOptions, Redact } from './types';
 import {
   RedactingSpanExporter,
@@ -36,6 +33,7 @@ import {
   _resetGitContextCache,
 } from './git_context';
 import { ContextIdGenerator, _resetTraceIdState, _setInternalMode } from './trace-id';
+import { warnAboutNewerApi } from './api-version-check';
 import { assertValidProjectId, _resetProjectIdState } from './project-id';
 import { collector as usageCollector } from './eval/usage';
 
@@ -387,16 +385,16 @@ export class TraceRoot {
     // These processors enrich spans emitted by Vercel AI SDK's experimental_telemetry
     // with OpenInference semantic conventions (model name, token counts, IO, etc.)
     // before they reach the OTLP exporter. All other SDK spans pass through unchanged.
-    const innerProcessor = options.disableBatch
-      ? new OpenInferenceSimpleSpanProcessor({ exporter })
-      : new OpenInferenceBatchSpanProcessor({
-          exporter,
-          config: {
+    const innerProcessor = createVercelSpanProcessor(
+      exporter,
+      options.disableBatch
+        ? undefined
+        : {
             scheduledDelayMillis: flushIntervalSec * 1000,
             maxExportBatchSize: flushAt,
             exportTimeoutMillis: timeoutSec * 1000,
           },
-        });
+    );
 
     _provider = new NodeTracerProvider(
       target.internal ? { idGenerator: new ContextIdGenerator() } : {},
@@ -423,6 +421,7 @@ export class TraceRoot {
     // the global delegate: if not, spans flow through the other provider and trace-id
     // forcing silently does nothing. Surface it loudly and record it for isTracingActive().
     _tracingActive = globalTracerDelegate() === _provider;
+    if (_tracingActive) warnAboutNewerApi();
     if (!_tracingActive) {
       console.error(
         '[traceroot] tracer-provider registration was rejected: another OpenTelemetry ' +
