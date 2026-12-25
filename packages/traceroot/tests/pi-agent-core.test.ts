@@ -467,6 +467,88 @@ describe('instrumentPiAgentCore', () => {
     assert.equal(roots()[1].status.code, SpanStatusCode.OK);
   });
 
+  it('traces a continue() run under its own AGENT span', async () => {
+    const Base = makeFakeAgentClass();
+    class Continuable extends Base {
+      // pi's continue() runs the loop directly; it does not call prompt().
+      continue(): Promise<void> {
+        return Base.prototype.prompt.call(this, '');
+      }
+    }
+    instrumentPiAgentCore({ Agent: Continuable });
+    await new Continuable().continue();
+    const spans = exporter.getFinishedSpans();
+    assert.deepEqual(spans.map((s) => s.name).sort(), ['Agent.continue', 'bash: ls', 'm1', 'm1']);
+    const root = spans.find((s) => s.name === 'Agent.continue')!;
+    assert.equal(root.status.code, SpanStatusCode.OK);
+    assert.equal(attrsOf(root)['openinference.span.kind'], 'AGENT');
+    assert.equal(attrsOf(root)['input.value'], undefined, 'continue() takes no prompt');
+    assert.equal(attrsOf(root)['output.value'], 'done');
+    for (const llm of spans.filter((s) => s.name === 'm1')) {
+      assert.equal(llm.parentSpanId, root.spanContext().spanId);
+    }
+  });
+
+  it('a continue() that pi rejects mid-run leaves the running trace alone', async () => {
+    let finish = (): void => {};
+    class Busy {
+      listeners: Listener[] = [];
+      subscribe(l: Listener): () => void {
+        this.listeners.push(l);
+        return () => {};
+      }
+      prompt(_text: string): Promise<void> {
+        return new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+      }
+      async continue(): Promise<void> {
+        throw new Error('Agent is already processing.');
+      }
+    }
+    instrumentPiAgentCore({ Agent: Busy });
+    const agent = new Busy();
+    const running = agent.prompt('one');
+    await assert.rejects(() => agent.continue(), /already processing/);
+    assert.equal(exporter.getFinishedSpans().length, 0, 'the run in progress is still open');
+    finish();
+    await running;
+    const spans = exporter.getFinishedSpans();
+    assert.deepEqual(
+      spans.map((s) => [s.name, s.status.code]),
+      [['Agent.prompt', SpanStatusCode.OK]],
+    );
+  });
+
+  it('a prompt() that pi rejects during a continue() leaves the running trace alone', async () => {
+    let finish = (): void => {};
+    class Busy {
+      subscribe(_l: Listener): () => void {
+        return () => {};
+      }
+      async prompt(_text: string): Promise<void> {
+        throw new Error('Agent is already processing a prompt.');
+      }
+      continue(): Promise<void> {
+        return new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+      }
+    }
+    instrumentPiAgentCore({ Agent: Busy });
+    const agent = new Busy();
+    const running = agent.continue();
+    await assert.rejects(() => agent.prompt('two'), /already processing/);
+    assert.equal(exporter.getFinishedSpans().length, 0, 'the run in progress is still open');
+    finish();
+    await running;
+    const spans = exporter.getFinishedSpans();
+    assert.deepEqual(
+      spans.map((s) => [s.name, s.status.code]),
+      [['Agent.continue', SpanStatusCode.OK]],
+    );
+  });
+
   it('closes dangling spans when the run throws', async () => {
     const Base = makeFakeAgentClass();
     class Throwing extends Base {
