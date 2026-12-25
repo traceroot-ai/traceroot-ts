@@ -60,18 +60,28 @@ export function applyModel(
   }
 }
 
+// A usable token count: a finite number, 0 or more. 0 is written too: an LLM span with
+// no token counts gets its tokens and cost estimated from its text on ingest. Anything
+// else (missing, undefined, null, negative, NaN) counts as not supplied and writes nothing.
+function tokenCount(n: number | undefined): number | undefined {
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
 export function applyUsage(span: Span, usage: TokenUsage): void {
-  const input = usage.input ?? 0;
-  const cacheRead = usage.cacheRead ?? 0;
-  const cacheWrite = usage.cacheWrite ?? 0;
-  const output = usage.output ?? 0;
-  const prompt = input + cacheRead + cacheWrite; // GROSS
-  if (prompt > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_PROMPT, prompt);
-  if (output > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_COMPLETION, output);
-  const total = usage.total ?? prompt + output;
-  if (total > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_TOTAL, total);
-  if (cacheRead > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_CACHE_READ, cacheRead);
-  if (cacheWrite > 0) span.setAttribute(OI_LLM_TOKEN_COUNT_CACHE_WRITE, cacheWrite);
+  const input = tokenCount(usage.input);
+  const cacheRead = tokenCount(usage.cacheRead);
+  const cacheWrite = tokenCount(usage.cacheWrite);
+  const output = tokenCount(usage.output);
+  const hasPrompt = input !== undefined || cacheRead !== undefined || cacheWrite !== undefined;
+  const prompt = (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0); // GROSS
+  if (hasPrompt) span.setAttribute(OI_LLM_TOKEN_COUNT_PROMPT, prompt);
+  if (output !== undefined) span.setAttribute(OI_LLM_TOKEN_COUNT_COMPLETION, output);
+  const total =
+    tokenCount(usage.total) ??
+    (hasPrompt || output !== undefined ? prompt + (output ?? 0) : undefined);
+  if (total !== undefined) span.setAttribute(OI_LLM_TOKEN_COUNT_TOTAL, total);
+  if (cacheRead !== undefined) span.setAttribute(OI_LLM_TOKEN_COUNT_CACHE_READ, cacheRead);
+  if (cacheWrite !== undefined) span.setAttribute(OI_LLM_TOKEN_COUNT_CACHE_WRITE, cacheWrite);
   // Preserve the full object (incl. any custom keys) as a blob for completeness.
   const blob = trySerialize(usage);
   if (blob !== undefined) span.setAttribute(LLM_USAGE, blob);
