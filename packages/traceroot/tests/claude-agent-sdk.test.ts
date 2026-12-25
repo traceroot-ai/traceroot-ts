@@ -1220,5 +1220,490 @@ describe('Claude Agent SDK instrumentation', () => {
       const read = spans.find((s) => s.name === 'Read')!;
       assert.equal(read.parentSpanId, llm(50)[0].spanContext().spanId);
     });
+
+    describe('usage the Agent SDK only reports per model', () => {
+      type Total = [input: number, cacheRead: number, cacheCreation: number, output: number];
+      type Row = [name: string, model: unknown, ...usage: unknown[]];
+
+      const OPUS = 'claude-opus-4-7';
+      const HAIKU = 'claude-haiku-4-5';
+      const NAME = 'ClaudeAgent.unattributed_usage';
+      const on = (model: string, message: ReturnType<typeof call>) => ({
+        ...message,
+        message: { ...message.message, model },
+      });
+      const perModel = (totals: Record<string, Total>) =>
+        Object.fromEntries(
+          Object.entries(totals).map(([model, [input, cacheRead, cacheCreation, output]]) => [
+            model,
+            {
+              inputTokens: input,
+              outputTokens: output,
+              cacheReadInputTokens: cacheRead,
+              cacheCreationInputTokens: cacheCreation,
+            },
+          ]),
+        );
+      const resultWith = (counts: Usage, totals: Record<string, Total>) => ({
+        ...result(counts),
+        modelUsage: perModel(totals),
+      });
+      // The subagent makes two calls. The Agent SDK sends only the first, with a placeholder output.
+      const withSubagent = [
+        on(OPUS, call('msg_main_1', [1, 1000, 100])),
+        on(HAIKU, call('msg_sub_1', [50, 50_000, 5_000], 'toolu_a')),
+        on(OPUS, call('msg_main_2', [2, 2000, 200])),
+      ];
+      const opusTotal: Total = [3, 3000, 300, 30];
+      const haikuTotal: Total = [100, 100_000, 10_000, 600];
+      const finished = resultWith([3, 3000, 300, 30], { [OPUS]: opusTotal, [HAIKU]: haikuTotal });
+      const missingHaiku: Row = [NAME, HAIKU, 55_050, 50_000, 5_000, 599];
+
+      async function replay(messages: unknown[], options: object = {}, error?: Error) {
+        const sdk = {
+          async *query(_params: QueryParams) {
+            yield* messages;
+            if (error) throw error;
+          },
+        };
+        wireClaudeAgentSDKInstrumentation(sdk);
+        const run = exhaustQuery(sdk, { prompt: 'hi', options: { model: OPUS, ...options } });
+        if (error) await assert.rejects(run, error);
+        else await run;
+        return exporter.getFinishedSpans();
+      }
+      const unattributed = (spans: Awaited<ReturnType<typeof replay>>) =>
+        spans
+          .filter((s) => s.attributes['claude_agent_sdk.unattributed_usage'])
+          .map(
+            ({ name, attributes }): Row => [
+              name,
+              attributes['llm.model_name'],
+              attributes['llm.token_count.prompt'] ?? 0,
+              attributes['llm.token_count.prompt_details.cache_read'] ?? 0,
+              attributes['llm.token_count.prompt_details.cache_creation'] ?? 0,
+              attributes['llm.token_count.completion'] ?? 0,
+            ],
+          );
+
+      it('records what no LLM span has on one span per model under the query', async () => {
+        const spans = await replay([...withSubagent, finished]);
+
+        assert.deepEqual(unattributed(spans), [missingHaiku]);
+        const query = spans.find((s) => s.name === 'ClaudeAgent.query')!;
+        const extra = spans.find((s) => s.name === NAME)!;
+        assert.equal(extra.parentSpanId, query.spanContext().spanId);
+        assert.equal(extra.attributes['openinference.span.kind'], 'LLM');
+        assert.equal(extra.attributes['input.value'], undefined);
+        assert.match(String(extra.attributes['output.value']), /^Usage the Agent SDK reported/);
+        assert.equal(spanDurationMs(extra), 0);
+        assert.equal(spans.at(-1), query);
+      });
+
+      it('adds no span when the LLM spans have everything', async () => {
+        const spans = await replay([
+          on(OPUS, call('msg_1', [1, 1000, 100])),
+          on(OPUS, call('msg_2', [2, 2000, 200])),
+          resultWith([3, 3000, 300, 30], { [OPUS]: opusTotal }),
+        ]);
+
+        assert.deepEqual(unattributed(spans), []);
+      });
+
+      it('uses the last of several results, which has the totals of the whole query', async () => {
+        const spans = await replay([
+          ...withSubagent,
+          finished,
+          on(OPUS, call('msg_main_3', [4, 4000, 400])),
+          resultWith([4, 4000, 400, 40], { [OPUS]: [7, 7000, 700, 70], [HAIKU]: haikuTotal }),
+        ]);
+
+        assert.deepEqual(unattributed(spans), [missingHaiku]);
+      });
+
+      it('records models that only the totals name', async () => {
+        const spans = await replay([
+          on(OPUS, call('msg_1', [1, 1000, 100])),
+          resultWith([1, 1000, 100, 10], {
+            [OPUS]: [1, 1000, 100, 10],
+            [`${HAIKU}[1m]`]: [5, 0, 0, 7],
+          }),
+        ]);
+
+        assert.deepEqual(unattributed(spans), [[NAME, HAIKU, 5, 0, 0, 7]]);
+      });
+
+      for (const [asked, answered] of [
+        ['claude-haiku-4-5[1m]', 'claude-haiku-4-5'],
+        ['claude-haiku-4-5', 'claude-haiku-4-5-20251001'],
+        ['claude-haiku-4-5@20251001', 'claude-haiku-4-5-20251001'],
+        ['us.anthropic.claude-haiku-4-5-20251001-v1:0', 'claude-haiku-4-5-20251001'],
+        ['claude-haiku-4-5', 'gateway/claude-haiku-4-5'],
+        ['my-model', 'my-model'],
+      ]) {
+        it(`matches ${asked} in the totals to ${answered} on the messages`, async () => {
+          const spans = await replay([
+            on(answered, call('msg_1', [1, 1000, 100])),
+            resultWith([1, 1000, 100, 10], { [asked]: [3, 3000, 300, 30] }),
+          ]);
+
+          assert.deepEqual(unattributed(spans), [[NAME, answered, 2202, 2000, 200, 20]]);
+        });
+      }
+
+      it("keeps a gateway's own model names apart", async () => {
+        const spans = await replay([
+          on('my-model-v1', call('msg_1', [1, 1000, 100])),
+          resultWith([1, 1000, 100, 10], {
+            'my-model-v1': [1, 1000, 100, 10],
+            'my-model-v2': [2, 2000, 200, 20],
+          }),
+        ]);
+
+        assert.deepEqual(unattributed(spans), [[NAME, 'my-model-v2', 2202, 2000, 200, 20]]);
+      });
+
+      it('adds up the entries of one model', async () => {
+        const spans = await replay([
+          on(OPUS, call('msg_1', [1, 1000, 100])),
+          on(OPUS, call('msg_2', [2, 2000, 200], 'toolu_a')),
+          resultWith([1, 1000, 100, 10], {
+            [OPUS]: [1, 1000, 100, 10],
+            [`${OPUS}[1m]`]: [4, 4000, 400, 40],
+          }),
+        ]);
+
+        assert.deepEqual(unattributed(spans), [[NAME, OPUS, 2202, 2000, 200, 39]]);
+      });
+
+      const { usage: _usage, ...messageWithoutUsage } = withSubagent[0].message;
+      const skipped: [reason: string, messages: unknown[], options?: object][] = [
+        ['the session was resumed', [...withSubagent, finished], { resume: 'session-1' }],
+        ['the session was continued', [...withSubagent, finished], { continue: true }],
+        [
+          'a CLI argument resumed the session',
+          [...withSubagent, finished],
+          { extraArgs: { resume: 'session-1' } },
+        ],
+        [
+          'a CLI argument continued the session',
+          [...withSubagent, finished],
+          { extraArgs: { continue: null } },
+        ],
+        ...[
+          ['--resume', 'session-1'],
+          ['--resume=session-1'],
+          ['-r', 'session-1'],
+          ['--continue'],
+          ['-c'],
+          ['--from-pr', '1'],
+        ].map((executableArgs): [string, unknown[], object] => [
+          `the executable got ${executableArgs.join(' ')}`,
+          [...withSubagent, finished],
+          { executableArgs },
+        ]),
+        ...['spawnClaudeCodeProcess', 'pathToClaudeCodeExecutable'].map(
+          (launcher): [string, unknown[], object] => [
+            `${launcher} may resume a session and the result doesn't show it`,
+            [...withSubagent, finished],
+            { [launcher]: 'custom' },
+          ],
+        ),
+        [
+          'the totals include calls from before the query',
+          [
+            ...withSubagent,
+            {
+              ...resultWith([3, 3000, 300, 30], {
+                [OPUS]: [9, 9000, 900, 90],
+                [HAIKU]: haikuTotal,
+              }),
+              model_usage_since_last_result: finished.modelUsage,
+            },
+          ],
+        ],
+        [
+          'the session was resumed, even if the result shows no earlier usage',
+          [...withSubagent, { ...finished, model_usage_since_last_result: finished.modelUsage }],
+          { resume: 'session-1' },
+        ],
+        ['the last result has no totals', [...withSubagent, finished, result([0, 0, 0, 0])]],
+        [
+          'a main-loop message has no usage',
+          [
+            { ...withSubagent[0], message: messageWithoutUsage },
+            ...withSubagent.slice(1),
+            finished,
+          ],
+        ],
+        [
+          'a subagent message has no usage',
+          [
+            withSubagent[0],
+            { ...withSubagent[1], message: { ...withSubagent[1].message, usage: undefined } },
+            withSubagent[2],
+            finished,
+          ],
+        ],
+        [
+          'the totals include earlier calls and the first result had no usage',
+          [
+            { ...resultWith([0, 0, 0, 0], {}), model_usage_since_last_result: {} },
+            ...withSubagent,
+            {
+              ...resultWith([3, 3000, 300, 30], {
+                [OPUS]: [9, 9000, 900, 90],
+                [HAIKU]: haikuTotal,
+              }),
+              model_usage_since_last_result: finished.modelUsage,
+            },
+          ],
+          { pathToClaudeCodeExecutable: '/usr/local/bin/claude' },
+        ],
+        ...['5', NaN, -1].map((count): [string, unknown[]] => [
+          `a count in the totals is the ${typeof count} ${count}`,
+          [
+            ...withSubagent,
+            { ...finished, modelUsage: { ...finished.modelUsage, other: { inputTokens: count } } },
+          ],
+        ]),
+        ['the result has no totals', [...withSubagent, result([3, 3000, 300, 30])]],
+        [
+          'the totals are null for a model',
+          [...withSubagent, { ...finished, modelUsage: { [OPUS]: null } }],
+        ],
+        ['a crash left the totals empty', [...withSubagent, resultWith([0, 0, 0, 0], {})]],
+        [
+          'the totals have less than the spans',
+          [
+            ...withSubagent,
+            resultWith([3, 3000, 300, 30], {
+              [OPUS]: [9, 9000, 900, 90],
+              [HAIKU]: [100, 0, 0, 600],
+            }),
+          ],
+        ],
+        [
+          'a model on the messages is not in the totals',
+          [
+            on('proxy-model', call('msg_1', [1, 1000, 100])),
+            resultWith([1, 1000, 100, 10], { [OPUS]: opusTotal }),
+          ],
+        ],
+      ];
+      for (const [reason, messages, options] of skipped) {
+        it(`adds no span when ${reason}`, async () => {
+          assert.deepEqual(unattributed(await replay(messages, options)), []);
+        });
+      }
+
+      it('ends at the last totals, also when a call comes after them', async () => {
+        const late = on(HAIKU, call('msg_sub_2', [50, 50_000, 5_000], 'toolu_a'));
+        const spans = await replay([...withSubagent, finished, late]);
+
+        assert.deepEqual(unattributed(spans), [[NAME, HAIKU, 0, 0, 0, 598]]);
+      });
+
+      it('records the same calls as before when /clear resets the totals', async () => {
+        const spans = await replay([
+          on(HAIKU, call('msg_1', [1, 1000, 100])),
+          resultWith([1, 1000, 100, 10], { [HAIKU]: [1, 1000, 100, 10] }),
+          on(OPUS, call('msg_2', [1, 1000, 100])),
+          resultWith([1, 1000, 100, 10], {
+            [HAIKU]: [1, 1000, 100, 10],
+            [OPUS]: [1, 1000, 100, 10],
+          }),
+          resultWith([0, 0, 0, 0], {}),
+          on(HAIKU, call('msg_3', [2, 2000, 200])),
+          resultWith([2, 2000, 200, 10], { [HAIKU]: [2, 2000, 200, 10] }),
+        ]);
+
+        const outputs = spans.map((s) => s.attributes['llm.token_count.completion']);
+        assert.deepEqual(outputs, [10, 10, 10, undefined]);
+      });
+
+      it('records a session with a custom executable when the result shows that it is new', async () => {
+        const first = { ...finished, model_usage_since_last_result: finished.modelUsage };
+        const second = {
+          ...resultWith([4, 4000, 400, 40], { [OPUS]: [7, 7000, 700, 70], [HAIKU]: haikuTotal }),
+          model_usage_since_last_result: perModel({ [OPUS]: [4, 4000, 400, 40] }),
+        };
+        const spans = await replay(
+          [...withSubagent, first, on(OPUS, call('msg_main_3', [4, 4000, 400])), second],
+          { pathToClaudeCodeExecutable: '/usr/local/bin/claude' },
+        );
+
+        assert.deepEqual(unattributed(spans), [missingHaiku]);
+      });
+
+      it('decides from the options the query started with', async () => {
+        const run = async (options: { resume?: string }, change: () => void) => {
+          exporter.reset();
+          const sdk = {
+            async *query(_params: QueryParams) {
+              yield* withSubagent;
+              change();
+              yield finished;
+            },
+          };
+          wireClaudeAgentSDKInstrumentation(sdk);
+          await exhaustQuery(sdk, { prompt: 'hi', options });
+          return unattributed(exporter.getFinishedSpans());
+        };
+        const resumed: { resume?: string } = { resume: 'session-1' };
+        const fresh: { resume?: string } = {};
+
+        assert.deepEqual(await run(resumed, () => delete resumed.resume), []);
+        assert.deepEqual(await run(fresh, () => (fresh.resume = 'session-2')), [missingHaiku]);
+      });
+
+      it('counts a call once when a span processor throws on it', async () => {
+        provider.addSpanProcessor({
+          onStart: () => {},
+          onEnd: (span) => {
+            if (String(span.attributes['output.value']).includes('msg_main_2'))
+              throw new Error('x');
+          },
+          forceFlush: async () => {},
+          shutdown: async () => {},
+        });
+        await assert.rejects(replay([...withSubagent, finished]), /x/);
+
+        assert.deepEqual(unattributed(exporter.getFinishedSpans()), [missingHaiku]);
+      });
+
+      it('records a new session whose resume options are set but empty', async () => {
+        const options = { resume: undefined, continue: false, extraArgs: {}, executableArgs: [] };
+
+        assert.deepEqual(unattributed(await replay([...withSubagent, finished], options)), [
+          missingHaiku,
+        ]);
+      });
+
+      it('records the rest of a query that throws after its result', async () => {
+        const spans = await replay([...withSubagent, finished], {}, new Error('max turns'));
+
+        assert.deepEqual(unattributed(spans), [missingHaiku]);
+      });
+
+      it("keeps a turn's output off the message the Agent SDK adds after an API error", async () => {
+        const spans = await replay([
+          on(OPUS, call('msg_1', [1, 1000, 100])),
+          on(OPUS, call('msg_2', [2, 2000, 200])),
+          on('<synthetic>', call('msg_error', [0, 0, 0, 0])),
+          resultWith([3, 3000, 300, 30], { [OPUS]: opusTotal }),
+        ]);
+
+        const error = spans.find((s) => s.attributes['llm.model_name'] === '<synthetic>')!;
+        assert.equal(error.attributes['llm.token_count.completion'], 0);
+        assert.deepEqual(unattributed(spans), [[NAME, OPUS, 0, 0, 0, 28]]);
+      });
+
+      for (const [end, model] of [
+        ['an API error', '<synthetic>'],
+        ['a fallback', HAIKU],
+      ]) {
+        const turn = [
+          on(OPUS, call('msg_1', [1, 1000, 100])),
+          on(model, call('msg_2', model === HAIKU ? [2, 2000, 200] : [0, 0, 0, 0])),
+        ];
+        const opusOutput = model === HAIKU ? 10 : 30;
+        const done = resultWith([3, 3000, 300, 30], {
+          [OPUS]: [1, 1000, 100, opusOutput],
+          ...(model === HAIKU ? { [HAIKU]: [2, 2000, 200, 20] } : {}),
+        });
+
+        it(`keeps the turn's output on the last message after ${end} in a resumed session`, async () => {
+          const spans = await replay([...turn, done], { resume: 'session-1' });
+
+          const last = spans.find((s) => s.attributes['llm.model_name'] === model)!;
+          assert.equal(last.attributes['llm.token_count.completion'], 29);
+          assert.deepEqual(unattributed(spans), []);
+        });
+      }
+
+      it('records the rest when a turn includes a call that broke off', async () => {
+        // The result's usage has the broken call, the totals don't. No message shows it.
+        const spans = await replay([
+          ...withSubagent,
+          finished,
+          on(OPUS, call('msg_main_3', [4, 4000, 400])),
+          resultWith([7, 7000, 700, 40], { [OPUS]: [7, 7000, 700, 70], [HAIKU]: haikuTotal }),
+        ]);
+
+        assert.deepEqual(unattributed(spans), [[NAME, OPUS, 0, 0, 0, 39], missingHaiku]);
+      });
+
+      for (const [reason, totals] of [
+        ['the totals have other model names', { 'asked-opus': opusTotal }],
+        ['the result has no totals', undefined],
+      ] as [string, Record<string, Total> | undefined][]) {
+        it(`keeps the output of a turn with two models when ${reason}`, async () => {
+          const spans = await replay([
+            on('big-model', call('msg_1', [1, 1000, 100])),
+            on('small-model', call('msg_2', [2, 2000, 200])),
+            totals ? resultWith([3, 3000, 300, 30], totals) : result([3, 3000, 300, 30]),
+          ]);
+
+          const last = spans.find((s) => s.attributes['llm.model_name'] === 'small-model')!;
+          assert.equal(last.attributes['llm.token_count.completion'], 29);
+          assert.deepEqual(unattributed(spans), []);
+        });
+      }
+
+      it('gives the last call the rest of the output when its turn used one model', async () => {
+        const spans = await replay([
+          on(HAIKU, call('msg_1', [1, 1000, 100])),
+          resultWith([1, 1000, 100, 10], { [HAIKU]: [1, 1000, 100, 10] }),
+          on(HAIKU, call('msg_sub_1', [2, 2000, 200], 'toolu_a')),
+          on('proxy-model', call('msg_2', [3, 3000, 300])),
+          resultWith([3, 3000, 300, 20], {
+            [HAIKU]: [3, 3000, 300, 40],
+            [OPUS]: [3, 3000, 300, 20],
+          }),
+        ]);
+
+        const proxy = spans.find((s) => s.attributes['llm.model_name'] === 'proxy-model')!;
+        assert.equal(proxy.attributes['llm.token_count.completion'], 20);
+      });
+
+      it('writes counts of 0, so they are not estimated from the text on top of the rest', async () => {
+        // Some gateways report 0 when an answer starts and the real counts when it ends.
+        const spans = await replay([
+          on(OPUS, call('msg_main_1', [0, 0, 0, 0])),
+          on(HAIKU, call('msg_sub_1', [0, 0, 0, 0], 'toolu_a')),
+          resultWith([1, 1000, 100, 10], {
+            [OPUS]: [1, 1000, 100, 10],
+            [HAIKU]: [5, 5000, 500, 50],
+          }),
+        ]);
+
+        const subagentCall = spans.find((s) => s.attributes['llm.model_name'] === HAIKU)!;
+        assert.equal(subagentCall.attributes['llm.token_count.prompt'], 0);
+        assert.equal(subagentCall.attributes['llm.token_count.completion'], 0);
+        assert.deepEqual(unattributed(spans), [
+          [NAME, OPUS, 1, 0, 0, 0],
+          [NAME, HAIKU, 5505, 5000, 500, 50],
+        ]);
+      });
+
+      it('leaves the output of a turn with a fallback to the extra spans', async () => {
+        const spans = await replay([
+          on(OPUS, call('msg_1', [1, 1000, 100])),
+          on(HAIKU, call('msg_2', [2, 2000, 200])),
+          resultWith([3, 3000, 300, 30], {
+            [OPUS]: [1, 1000, 100, 10],
+            [HAIKU]: [2, 2000, 200, 20],
+          }),
+        ]);
+
+        const fallback = spans.find((s) => s.attributes['llm.model_name'] === HAIKU)!;
+        assert.equal(fallback.attributes['llm.token_count.completion'], 1);
+        assert.deepEqual(unattributed(spans), [
+          [NAME, OPUS, 0, 0, 0, 9],
+          [NAME, HAIKU, 0, 0, 0, 19],
+        ]);
+      });
+    });
   });
 });
