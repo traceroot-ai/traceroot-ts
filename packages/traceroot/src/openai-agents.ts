@@ -5,8 +5,10 @@ import {
   AGENT_NAME,
   OI_INPUT_VALUE,
   OI_LLM_MODEL_NAME,
+  OI_LLM_TOKEN_COUNT_CACHE_READ,
   OI_LLM_TOKEN_COUNT_COMPLETION,
   OI_LLM_TOKEN_COUNT_PROMPT,
+  OI_LLM_TOKEN_COUNT_REASONING,
   OI_OUTPUT_VALUE,
   OI_SPAN_KIND,
   SPAN_METADATA,
@@ -77,6 +79,61 @@ export function getSpanName(data: SpanData): string {
   }
 }
 
+// The Responses API's usage shape, which @openai/agents also uses for a generation span's `usage`.
+type ResponsesUsage = {
+  input_tokens?: unknown;
+  output_tokens?: unknown;
+  input_tokens_details?: { cached_tokens?: unknown } | null;
+  output_tokens_details?: { reasoning_tokens?: unknown } | null;
+};
+
+// @openai/agents' chat completions model sets a generation span's `usage` only when the call fails
+// or its stream is cut short. Otherwise the span's output holds the raw chat completion, whose
+// usage is the call's. A stream with no usage chunk gets zeros there, not the call's usage, so those
+// are left out and ingest estimates the counts from the text.
+function chatCompletionUsage(output: unknown): ResponsesUsage | undefined {
+  const usage = (Array.isArray(output) ? output[0] : undefined)?.usage as
+    | {
+        prompt_tokens?: unknown;
+        completion_tokens?: unknown;
+        prompt_tokens_details?: { cached_tokens?: unknown } | null;
+        completion_tokens_details?: { reasoning_tokens?: unknown } | null;
+      }
+    | undefined;
+  const prompt = tokenCount(usage?.prompt_tokens);
+  const completion = tokenCount(usage?.completion_tokens);
+  if (prompt === undefined || (prompt === 0 && !completion)) return undefined;
+  return {
+    input_tokens: prompt,
+    output_tokens: completion,
+    input_tokens_details: usage?.prompt_tokens_details,
+    output_tokens_details: usage?.completion_tokens_details,
+  };
+}
+
+// A token count is a finite, non-negative number; anything else is left out rather than priced.
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+// Cached input tokens are part of the input count, and reasoning tokens of the output count, as in
+// OpenInference's OpenAI spans; ingest prices them at their own rates.
+function setUsage(
+  attrs: Record<string, string | number | boolean>,
+  usage: ResponsesUsage | undefined,
+): void {
+  const counts: [string, unknown][] = [
+    [OI_LLM_TOKEN_COUNT_PROMPT, usage?.input_tokens],
+    [OI_LLM_TOKEN_COUNT_COMPLETION, usage?.output_tokens],
+    [OI_LLM_TOKEN_COUNT_CACHE_READ, usage?.input_tokens_details?.cached_tokens],
+    [OI_LLM_TOKEN_COUNT_REASONING, usage?.output_tokens_details?.reasoning_tokens],
+  ];
+  for (const [key, value] of counts) {
+    const count = tokenCount(value);
+    if (count !== undefined) attrs[key] = count;
+  }
+}
+
 export function getSpanAttributes(data: SpanData): Record<string, string | number | boolean> {
   const attrs: Record<string, string | number | boolean> = {
     [OI_SPAN_KIND]: SPAN_KIND[data.type],
@@ -91,21 +148,20 @@ export function getSpanAttributes(data: SpanData): Record<string, string | numbe
       if (data.input != null) attrs[OI_INPUT_VALUE] = data.input;
       if (data.output != null) attrs[OI_OUTPUT_VALUE] = data.output;
       break;
-    case 'generation':
+    case 'generation': {
       if (data.model) attrs[OI_LLM_MODEL_NAME] = data.model;
       if (data.input != null) attrs[OI_INPUT_VALUE] = JSON.stringify(data.input);
       if (data.output != null) attrs[OI_OUTPUT_VALUE] = JSON.stringify(data.output);
-      if (data.usage?.input_tokens != null)
-        attrs[OI_LLM_TOKEN_COUNT_PROMPT] = data.usage.input_tokens;
-      if (data.usage?.output_tokens != null)
-        attrs[OI_LLM_TOKEN_COUNT_COMPLETION] = data.usage.output_tokens;
+      setUsage(
+        attrs,
+        (data.usage as ResponsesUsage | undefined) ?? chatCompletionUsage(data.output),
+      );
       break;
+    }
     case 'response': {
       const r = data._response as Record<string, unknown> | undefined;
       if (r?.model) attrs[OI_LLM_MODEL_NAME] = r.model as string;
-      const usage = r?.usage as Record<string, number> | undefined;
-      if (usage?.input_tokens != null) attrs[OI_LLM_TOKEN_COUNT_PROMPT] = usage.input_tokens;
-      if (usage?.output_tokens != null) attrs[OI_LLM_TOKEN_COUNT_COMPLETION] = usage.output_tokens;
+      setUsage(attrs, r?.usage as ResponsesUsage | undefined);
       if (data._input != null)
         attrs[OI_INPUT_VALUE] =
           typeof data._input === 'string' ? data._input : JSON.stringify(data._input);
