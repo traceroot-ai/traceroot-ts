@@ -11,7 +11,12 @@ import {
   warnIfForcingFailed,
   withForcedTraceId,
 } from './trace-id';
-import { assertValidProjectId, contextWithProjectId, shouldAttachProjectId } from './project-id';
+import {
+  assertValidProjectId,
+  contextWithProjectId,
+  projectIdFromContext,
+  shouldAttachProjectId,
+} from './project-id';
 
 let _hasWarnedUninit = false;
 
@@ -224,12 +229,31 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
   // Carry the project id into the children's context too — the generator's span
   // context is rebuilt from context.active(), which does not include the value
   // the root was started under.
-  const spanCtx = trace.setSpan(withProjectId(context.active()), span);
+  //
+  // context.active() is read fresh on every resume, not once before the loop:
+  // control leaves this frame at `yield value`, so a context change the caller
+  // makes between two items — different baggage, a different current span —
+  // must still reach the generator body on its next resume, the way it would
+  // for a plain function whose caller changed context around each call.
+  //
+  // Project attribution is the one piece of that resumed context that must NOT
+  // float with whatever is ambient on a later resume: withProjectId only applies
+  // an explicit options.projectId, so a generator that instead inherited its
+  // project id implicitly (no explicit projectId option) would otherwise pick up
+  // whatever project scope the caller happens to be in on each resume, stamping
+  // its nested spans with the wrong project even though they stay parented under
+  // this one. Pin it once, from either attachedProjectId or whatever was ambient
+  // at creation time, and reapply that fixed value on every resume instead of
+  // re-deriving it from context.active().
+  const projectIdAtCreation = attachedProjectId ?? projectIdFromContext(context.active());
+  const pinProjectId = (base: Context): Context =>
+    projectIdAtCreation !== undefined ? contextWithProjectId(base, projectIdAtCreation) : base;
   const innerGen = fn(...args);
 
   const collected: T[] = [];
   try {
     while (true) {
+      const spanCtx = trace.setSpan(pinProjectId(context.active()), span);
       const { value, done } = await context.with(spanCtx, () => innerGen.next());
       if (done) break;
       collected.push(value as T);
