@@ -4,7 +4,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { GITHUB_REPOSITORY, GITHUB_SHA } from './constants';
 
-const REPO_URL_RE = /(?:https?:\/\/|ssh:\/\/git@|git@)github\.com[:/](.+?)(?:\.git)?$/;
+// CI checkouts often carry a token in the remote (https://x-access-token:...@github.com/o/r).
+const REPO_URL_RE =
+  /^(?:(?:git\+)?(?:https?:\/\/(?:[^/@\s]+@)?|ssh:\/\/git@)|git@)github\.com[:/](.+?)(?:\.git)?\/?$/;
 const SHA_RE = /^[0-9a-f]{40}$/;
 
 let _gitRootCache: string | null = null; // null = not yet detected, '' = failed
