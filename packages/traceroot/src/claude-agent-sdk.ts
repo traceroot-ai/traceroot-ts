@@ -128,17 +128,21 @@ type QueryState = {
   // One per agent: the messages of parallel agents interleave.
   pendingCallsByParent: Map<string, PendingCall>;
   querySpan: OTelSpan;
-  // The last result's usage of the whole query.
+  // The last result's usage of the whole session.
   queryTotals?: ClaudeModelUsage;
   rawSubagentToolUseIdToToolUseId: Map<string, string>;
   // What the LLM spans have.
   recordedUsage: UsageByModel;
+  // What each result says was used since the one before. Undefined if one of them doesn't say it.
+  reportedUsage?: ClaudeModelUsage[];
+  // Whether the session started with this query, so that the totals are this query's alone.
+  startedSession: boolean;
   subagents: Map<string, SubagentState>;
   toolUseToParent: Map<string, string | null>;
   tools: Map<string, ToolState>;
-  // Whether the totals are this query's alone and every LLM span has counts. Unset while only a
-  // result can show that the session is new.
-  totalsUsable?: boolean;
+  // Set if an LLM span has no counts: traceroot estimates them from its text, and then what the
+  // results report would count the call again.
+  hasUncountedCall?: boolean;
   tracer: ReturnType<typeof trace.getTracer>;
   // What main-loop LLM spans have recorded since the last result message.
   turnUsage: ClaudeUsage;
@@ -279,16 +283,17 @@ function addUsage(byModel: UsageByModel, model: string, usage: ClaudeUsage, sign
   byModel.set(name, entry);
 }
 
-// The totals of a resumed session can include its earlier queries. Undefined with options that can
-// resume one without saying so.
-function startsNewSession(options: ClaudeAgentSDKQueryOptions | undefined): boolean | undefined {
-  if (options?.resume || options?.continue) return false;
-  const custom =
+// The totals of a resumed session can include its earlier queries. False with any option that can
+// resume one.
+function startsNewSession(options: ClaudeAgentSDKQueryOptions | undefined): boolean {
+  return !(
+    options?.resume ||
+    options?.continue ||
     Object.keys(options?.executableArgs ?? {}).length > 0 ||
     Object.keys(options?.extraArgs ?? {}).length > 0 ||
     options?.pathToClaudeCodeExecutable ||
-    options?.spawnClaudeCodeProcess;
-  return custom ? undefined : true;
+    options?.spawnClaudeCodeProcess
+  );
 }
 
 function llmParentKey(parentToolUseId: string | null | undefined): string {
@@ -743,14 +748,16 @@ function adjustPendingAssistantUsageFromResult(
   }
 }
 
-// What the query's totals have beyond the recorded usage. Undefined if they can't be used.
+// What the query used beyond the recorded usage. Undefined if that can't be told.
 function unattributedUsage(state: QueryState, pending?: UsageByModel): UsageByModel | undefined {
-  if (!state.totalsUsable || !state.queryTotals) return undefined;
+  const { queryTotals, reportedUsage, startedSession } = state;
+  const used = reportedUsage ?? (startedSession && queryTotals ? [queryTotals] : []);
+  if (state.hasUncountedCall || !used.length) return undefined;
   const rest: UsageByModel = new Map();
   for (const recorded of [state.recordedUsage, pending ?? new Map()] as UsageByModel[]) {
     for (const { model, usage } of recorded.values()) addUsage(rest, model, usage, -1);
   }
-  for (const [model, total] of Object.entries(state.queryTotals)) {
+  for (const [model, total] of used.flatMap((usage) => Object.entries(usage))) {
     // [1m] asks for the long context window. Messages don't have it.
     addUsage(rest, model.replace(/\[1m\]$/, ''), {
       input_tokens: total?.inputTokens,
@@ -853,8 +860,7 @@ function processMessage(
   }
 
   if (message.type === 'assistant') {
-    // traceroot estimates a span without counts from its text. The totals would count it again.
-    if (!getUsage(message)) state.totalsUsable = false;
+    if (!getUsage(message)) state.hasUncountedCall = true;
     const now = new Date();
     const messageId = message.message?.id;
     const parentKey = llmParentKey(message.parent_tool_use_id);
@@ -881,10 +887,12 @@ function processMessage(
     const now = new Date();
     const sinceLastResult = message.model_usage_since_last_result;
     const noTotalsYet = Object.keys(state.queryTotals ?? {}).length === 0;
-    if (sinceLastResult && noTotalsYet && state.totalsUsable !== false) {
-      // On the first result with usage of a new session, this is the same as the totals.
-      state.totalsUsable = isDeepStrictEqual(sinceLastResult, message.modelUsage);
+    if (sinceLastResult && noTotalsYet && !isDeepStrictEqual(sinceLastResult, message.modelUsage)) {
+      // The totals have more than the first usage of the query: other code resumed the session.
+      state.startedSession = false;
     }
+    if (sinceLastResult) state.reportedUsage?.push(sinceLastResult);
+    else state.reportedUsage = undefined;
     state.queryTotals = message.modelUsage;
     adjustPendingAssistantUsageFromResult(state, message);
     // Background subagents can go on after the result.
@@ -970,10 +978,11 @@ function wrapQuery(
           querySpan,
           rawSubagentToolUseIdToToolUseId: new Map(),
           recordedUsage: new Map(),
+          reportedUsage: [],
+          startedSession: startsNewSession(params.options),
           subagents: new Map(),
           toolUseToParent: new Map(),
           tools: new Map(),
-          totalsUsable: startsNewSession(params.options),
           tracer,
           turnUsage: {},
         };

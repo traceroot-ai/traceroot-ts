@@ -1409,24 +1409,6 @@ describe('Claude Agent SDK instrumentation', () => {
             { [launcher]: 'custom' },
           ],
         ),
-        [
-          'the totals include calls from before the query',
-          [
-            ...withSubagent,
-            {
-              ...resultWith([3, 3000, 300, 30], {
-                [OPUS]: [9, 9000, 900, 90],
-                [HAIKU]: haikuTotal,
-              }),
-              model_usage_since_last_result: finished.modelUsage,
-            },
-          ],
-        ],
-        [
-          'the session was resumed, even if the result shows no earlier usage',
-          [...withSubagent, { ...finished, model_usage_since_last_result: finished.modelUsage }],
-          { resume: 'session-1' },
-        ],
         ['the last result has no totals', [...withSubagent, finished, result([0, 0, 0, 0])]],
         [
           'a main-loop message has no usage',
@@ -1444,21 +1426,6 @@ describe('Claude Agent SDK instrumentation', () => {
             withSubagent[2],
             finished,
           ],
-        ],
-        [
-          'the totals include earlier calls and the first result had no usage',
-          [
-            { ...resultWith([0, 0, 0, 0], {}), model_usage_since_last_result: {} },
-            ...withSubagent,
-            {
-              ...resultWith([3, 3000, 300, 30], {
-                [OPUS]: [9, 9000, 900, 90],
-                [HAIKU]: haikuTotal,
-              }),
-              model_usage_since_last_result: finished.modelUsage,
-            },
-          ],
-          { pathToClaudeCodeExecutable: '/usr/local/bin/claude' },
         ],
         ...['5', NaN, -1].map((count): [string, unknown[]] => [
           `a count in the totals is the ${typeof count} ${count}`,
@@ -1522,18 +1489,94 @@ describe('Claude Agent SDK instrumentation', () => {
         assert.deepEqual(outputs, [10, 10, 10, undefined]);
       });
 
-      it('records a session with a custom executable when the result shows that it is new', async () => {
-        const first = { ...finished, model_usage_since_last_result: finished.modelUsage };
-        const second = {
-          ...resultWith([4, 4000, 400, 40], { [OPUS]: [7, 7000, 700, 70], [HAIKU]: haikuTotal }),
-          model_usage_since_last_result: perModel({ [OPUS]: [4, 4000, 400, 40] }),
-        };
+      // From Agent SDK 0.3.309 on, each result also has the usage since the one before.
+      const since = (message: object, usage: Record<string, Total>) => ({
+        ...message,
+        model_usage_since_last_result: perModel(usage),
+      });
+      const ownUsage = { [OPUS]: opusTotal, [HAIKU]: haikuTotal };
+      const withEarlierUsage = resultWith([3, 3000, 300, 30], {
+        [OPUS]: [9, 9000, 900, 90],
+        [HAIKU]: [700, 700_000, 70_000, 900],
+      });
+
+      for (const [how, options] of [
+        ['resume', { resume: 'session-1' }],
+        ['continue', { continue: true }],
+        ['extraArgs', { extraArgs: { resume: 'session-1' } }],
+        ['executableArgs', { executableArgs: ['--resume', 'session-1'] }],
+        ['pathToClaudeCodeExecutable', { pathToClaudeCodeExecutable: 'custom' }],
+        ['spawnClaudeCodeProcess', { spawnClaudeCodeProcess: 'custom' }],
+        ['other code', {}],
+      ] as const) {
+        it(`records only the query's own usage in a session resumed by ${how}`, async () => {
+          const spans = await replay([...withSubagent, since(withEarlierUsage, ownUsage)], options);
+
+          assert.deepEqual(unattributed(spans), [missingHaiku]);
+        });
+      }
+
+      it('adds up what several results report', async () => {
         const spans = await replay(
-          [...withSubagent, first, on(OPUS, call('msg_main_3', [4, 4000, 400])), second],
-          { pathToClaudeCodeExecutable: '/usr/local/bin/claude' },
+          [
+            since(resultWith([0, 0, 0, 0], {}), {}),
+            ...withSubagent,
+            since(withEarlierUsage, ownUsage),
+            on(OPUS, call('msg_main_3', [4, 4000, 400])),
+            since(resultWith([4, 4000, 400, 40], {}), {
+              [OPUS]: [4, 4000, 400, 40],
+              [HAIKU]: [1, 0, 0, 1],
+            }),
+          ],
+          { resume: 'session-1' },
         );
 
+        assert.deepEqual(unattributed(spans), [[NAME, HAIKU, 55_051, 50_000, 5_000, 600]]);
+      });
+
+      it('keeps the usage from before a /clear, which resets the totals', async () => {
+        const spans = await replay([
+          ...withSubagent,
+          since(finished, ownUsage),
+          since(resultWith([0, 0, 0, 0], {}), {}),
+          on(OPUS, call('msg_main_3', [4, 4000, 400])),
+          since(resultWith([4, 4000, 400, 40], { [OPUS]: [4, 4000, 400, 40] }), {
+            [OPUS]: [4, 4000, 400, 40],
+          }),
+        ]);
+
         assert.deepEqual(unattributed(spans), [missingHaiku]);
+      });
+
+      it('uses the totals if one result lacks its own usage', async () => {
+        const messages = [
+          since(resultWith([0, 0, 0, 0], {}), {}),
+          ...withSubagent,
+          { ...finished, model_usage_since_last_result: null },
+        ];
+
+        assert.deepEqual(unattributed(await replay(messages)), [missingHaiku]);
+        exporter.reset();
+        assert.deepEqual(unattributed(await replay(messages, { resume: 'session-1' })), []);
+      });
+
+      it('adds no span if other code resumed the session and one result lacks its own usage', async () => {
+        const spans = await replay([
+          on(OPUS, call('msg_main_0', [1, 1000, 100])),
+          since(withEarlierUsage, { [OPUS]: [1, 1000, 100, 30] }),
+          ...withSubagent,
+          withEarlierUsage,
+        ]);
+
+        assert.deepEqual(unattributed(spans), []);
+      });
+
+      it('adds no span when a message has no usage, whatever the results report', async () => {
+        const [first, ...others] = withSubagent;
+        const uncounted = { ...first, message: messageWithoutUsage };
+        const spans = await replay([uncounted, ...others, since(finished, ownUsage)]);
+
+        assert.deepEqual(unattributed(spans), []);
       });
 
       it('decides from the options the query started with', async () => {
