@@ -492,9 +492,10 @@ function buildTraceRootAttributes(
 
 function mapToOISpanKind(type: SpanType): OISpanKind {
   switch (type) {
+    // Only the generation carries model and usage (the sum of its steps). Its steps,
+    // inference calls and stream chunks map to CHAIN, else each is an LLM span with no
+    // tokens or cost.
     case SpanType.MODEL_GENERATION:
-    case SpanType.MODEL_STEP:
-    case SpanType.MODEL_CHUNK:
       return 'LLM';
     case SpanType.TOOL_CALL:
     case SpanType.MCP_TOOL_CALL:
