@@ -589,3 +589,88 @@ describe('attribute co-existence', () => {
     assert.deepEqual(attrs['traceroot.span.ids_path'], []);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 9. RAG embeddings: only the embedding call carries model and usage
+// ---------------------------------------------------------------------------
+
+describe('RAG embedding spans', () => {
+  function withAttributes(span: AnyExportedSpan, attributes: unknown): AnyExportedSpan {
+    return { ...span, attributes } as unknown as AnyExportedSpan;
+  }
+
+  function usageKeys(attrs: Record<string, unknown>): string[] {
+    return Object.keys(attrs).filter((key) => key.startsWith('gen_ai.usage.'));
+  }
+
+  it('ingestion parent with one embedding child: only the child carries usage', async () => {
+    const { exporter, capture } = makeRig();
+    const traceId = uid();
+    const ingestion = withAttributes(
+      makeSpan({ traceId, name: 'rag ingestion', type: SpanType.RAG_INGESTION }),
+      { embeddingModel: 'text-embedding-3-small', embeddingProvider: 'openai' },
+    );
+    const embedding = withAttributes(
+      makeSpan({
+        traceId,
+        parentSpanId: ingestion.id,
+        name: 'rag embed',
+        type: SpanType.RAG_EMBEDDING,
+      }),
+      {
+        model: 'text-embedding-3-small',
+        provider: 'openai.embedding',
+        mode: 'ingest',
+        usage: { inputTokens: 14 },
+      },
+    );
+    const upsert = withAttributes(
+      makeSpan({
+        traceId,
+        parentSpanId: ingestion.id,
+        name: 'rag vector upsert',
+        type: SpanType.RAG_VECTOR_OPERATION,
+      }),
+      { operation: 'upsert', store: 'pgvector' },
+    );
+
+    await startSpan(exporter, ingestion);
+    await runSpan(exporter, embedding);
+    await runSpan(exporter, upsert);
+    await endSpan(exporter, ingestion);
+
+    const byName = new Map(
+      capture.spans.map((s) => [s.name, s.attributes as Record<string, unknown>]),
+    );
+    const embedAttrs = byName.get('rag embed')!;
+    assert.equal(embedAttrs['openinference.span.kind'], 'EMBEDDING');
+    assert.equal(embedAttrs['embedding.model_name'], 'text-embedding-3-small');
+    assert.equal(embedAttrs['gen_ai.system'], 'openai');
+    assert.deepEqual(usageKeys(embedAttrs), ['gen_ai.usage.input_tokens']);
+    assert.equal(embedAttrs['gen_ai.usage.input_tokens'], 14);
+
+    for (const name of ['rag ingestion', 'rag vector upsert']) {
+      const attrs = byName.get(name)!;
+      assert.equal(attrs['openinference.span.kind'], 'CHAIN', name);
+      assert.equal(attrs['embedding.model_name'], undefined, name);
+      assert.deepEqual(usageKeys(attrs), [], name);
+    }
+    assert.equal(capture.spans.filter((s) => usageKeys(s.attributes).length > 0).length, 1);
+  });
+
+  it('embedding without reported usage gets no token counts', async () => {
+    const { exporter, capture } = makeRig();
+    await runSpan(
+      exporter,
+      withAttributes(makeSpan({ name: 'rag embed', type: SpanType.RAG_EMBEDDING }), {
+        model: 'text-embedding-3-small',
+        provider: 'openai',
+        mode: 'query',
+      }),
+    );
+    const attrs = getAttrs(capture);
+    assert.equal(attrs['openinference.span.kind'], 'EMBEDDING');
+    assert.equal(attrs['embedding.model_name'], 'text-embedding-3-small');
+    assert.deepEqual(usageKeys(attrs), []);
+  });
+});

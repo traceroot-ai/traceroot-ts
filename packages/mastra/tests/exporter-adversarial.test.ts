@@ -514,6 +514,14 @@ describe('OTel span metadata correctness', () => {
     assert.equal(capture.spans[0].kind, SpanKind.CLIENT);
   });
 
+  it('span kind is CLIENT for RAG_EMBEDDING', async () => {
+    const { exporter, capture } = makeRig();
+    const span = makeSpan({ name: 'embed', type: SpanType.RAG_EMBEDDING });
+    await run(exporter, span);
+    const { SpanKind } = await import('@opentelemetry/api');
+    assert.equal(capture.spans[0].kind, SpanKind.CLIENT);
+  });
+
   it('OTel span is marked ended=true', async () => {
     const { exporter, capture } = makeRig();
     const span = makeSpan({ name: 'span' });

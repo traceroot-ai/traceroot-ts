@@ -10,6 +10,7 @@ import type {
   AnyExportedSpan,
   InitExporterOptions,
   ModelGenerationAttributes,
+  RagEmbeddingAttributes,
   TracingEvent,
   UsageStats,
 } from '@mastra/core/observability';
@@ -53,10 +54,11 @@ const OI_ATTRIBUTES = {
   OUTPUT_VALUE: 'output.value',
   SESSION_ID: 'session.id',
   USER_ID: 'user.id',
+  EMBEDDING_MODEL_NAME: 'embedding.model_name',
 } as const;
 
 // OpenInference span kind values
-type OISpanKind = 'AGENT' | 'LLM' | 'TOOL' | 'CHAIN';
+type OISpanKind = 'AGENT' | 'LLM' | 'TOOL' | 'CHAIN' | 'EMBEDDING';
 
 // gen_ai semconv (standard, used by multiple platforms)
 const GEN_AI_ATTRIBUTES = {
@@ -482,6 +484,16 @@ function buildTraceRootAttributes(
     Object.assign(attrs, buildUsageAttributes(modelAttrs.usage));
   }
 
+  // Embedding usage lives only on RAG_EMBEDDING spans; ingestion parents and
+  // vector-store operations carry none, so they stay unpriced.
+  if (span.type === SpanType.RAG_EMBEDDING) {
+    const embeddingAttrs = (span.attributes ?? {}) as RagEmbeddingAttributes;
+    if (embeddingAttrs.provider)
+      attrs[GEN_AI_ATTRIBUTES.SYSTEM] = normalizeProvider(embeddingAttrs.provider);
+    if (embeddingAttrs.model) attrs[OI_ATTRIBUTES.EMBEDDING_MODEL_NAME] = embeddingAttrs.model;
+    Object.assign(attrs, buildUsageAttributes(embeddingAttrs.usage));
+  }
+
   // Live tracing — span ancestry for real-time UI streaming.
   // Mirrors the Map-based path propagation in TraceRootSpanProcessor (PR #71).
   if (namePath !== undefined) attrs[TR_ATTRIBUTES.SPAN_PATH] = namePath;
@@ -499,6 +511,8 @@ function mapToOISpanKind(type: SpanType): OISpanKind {
     case SpanType.TOOL_CALL:
     case SpanType.MCP_TOOL_CALL:
       return 'TOOL';
+    case SpanType.RAG_EMBEDDING:
+      return 'EMBEDDING';
     default:
       // Mastra emits AGENT_RUN and other agent-level span types.
       // Map anything with "agent" in the name to AGENT, rest to CHAIN.
@@ -509,6 +523,7 @@ function mapToOISpanKind(type: SpanType): OISpanKind {
 function getOtelSpanKind(type: SpanType): SpanKind {
   switch (type) {
     case SpanType.MODEL_GENERATION:
+    case SpanType.RAG_EMBEDDING:
     case SpanType.MCP_TOOL_CALL:
       return SpanKind.CLIENT;
     default:
