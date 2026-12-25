@@ -37,9 +37,46 @@ export const SPAN_KIND_MAP: Record<SpanType, string> = {
   scorer: 'EVALUATOR',
 };
 
+// JSON.stringify has no Map/Set support: a Map has no enumerable own properties
+// (it keeps its entries in an internal slot), and neither does a Set, so each
+// silently serializes as `{}` with no error to catch. Map keys are JS values,
+// not JSON keys, so a non-string key is coerced the same way a plain object's
+// bracket-assigned key would be.
+function replaceMapsAndSets(_key: string, value: unknown): unknown {
+  if (value instanceof Map) {
+    return mapToPlainValue(value);
+  }
+  if (value instanceof Set) {
+    return Array.from(value);
+  }
+  return value;
+}
+
+// Coercing every key to a string the way a plain object's bracket assignment would
+// is lossy when two distinct keys stringify the same way (the Map key `1` and the
+// string key `'1'`, say): Object.fromEntries would silently keep only the later
+// entry. Detect that collision and fall back to an array of [key, value] pairs,
+// which can't collide, instead of silently dropping an entry.
+function mapToPlainValue(map: Map<unknown, unknown>): unknown {
+  const seen = new Set<string>();
+  let hasCollision = false;
+  for (const key of map.keys()) {
+    const coerced = String(key);
+    if (seen.has(coerced)) {
+      hasCollision = true;
+      break;
+    }
+    seen.add(coerced);
+  }
+  if (hasCollision) {
+    return Array.from(map, ([k, v]) => [k, v]);
+  }
+  return Object.fromEntries(Array.from(map, ([k, v]) => [String(k), v]));
+}
+
 export function trySerialize(value: unknown): string | undefined {
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value, replaceMapsAndSets);
   } catch {
     return undefined;
   }
