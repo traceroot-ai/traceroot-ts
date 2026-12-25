@@ -7,7 +7,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { trace, type Span } from '@opentelemetry/api';
+import { trace, TraceFlags, type Span } from '@opentelemetry/api';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 
 import { Dataset, Emitter, FakeTransport, evaluate, runSuite } from '../src/eval';
 import { TraceRoot, _resetForTesting } from '../src/traceroot';
@@ -33,8 +34,9 @@ function spyExporter(): string[] {
   assert.ok(proc, 'a TraceRootSpanProcessor should be registered after initialize()');
   const exported: string[] = [];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (proc as any).inner.onEnd = (span: { name: string }) => {
-    exported.push(span.name);
+  (proc as any).inner.onEnd = (span: ReadableSpan) => {
+    // A span the processor drops still reaches inner.onEnd, marked unsampled; it is not exported.
+    if (span.spanContext().traceFlags & TraceFlags.SAMPLED) exported.push(span.name);
   };
   return exported;
 }
@@ -473,7 +475,9 @@ describe('local: true export suppression at the exporter boundary', () => {
     assert.ok(proc, 'a TraceRootSpanProcessor should be registered after initialize()');
     const exported: string[] = [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (proc as any).inner.onEnd = (span: { name: string }) => exported.push(span.name);
+    (proc as any).inner.onEnd = (span: ReadableSpan) => {
+      if (span.spanContext().traceFlags & TraceFlags.SAMPLED) exported.push(span.name);
+    };
 
     const { startSpan } = await import('../src/spans');
     const ds = new Dataset('forced-id');
@@ -522,7 +526,9 @@ describe('local: true export suppression at the exporter boundary', () => {
     assert.ok(proc, 'a TraceRootSpanProcessor should be registered after initialize()');
     const exported: string[] = [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (proc as any).inner.onEnd = (span: { name: string }) => exported.push(span.name);
+    (proc as any).inner.onEnd = (span: ReadableSpan) => {
+      if (span.spanContext().traceFlags & TraceFlags.SAMPLED) exported.push(span.name);
+    };
 
     const { observe } = await import('../src/observe');
     const { startSpan } = await import('../src/spans');

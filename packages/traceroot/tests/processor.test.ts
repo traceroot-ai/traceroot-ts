@@ -6,6 +6,10 @@ import {
   BatchSpanProcessor,
   SpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
+import {
+  OpenInferenceBatchSpanProcessor,
+  OpenInferenceSimpleSpanProcessor,
+} from '@arizeai/openinference-vercel';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { ExportResult, ExportResultCode } from '@opentelemetry/core';
 import {
@@ -394,6 +398,32 @@ describe('TraceRootSpanProcessor exportSpan', () => {
     assert.equal(child.name, 'kept-child');
     assert.equal(child.parentSpanId, parentId);
   });
+
+  for (const Inner of [OpenInferenceSimpleSpanProcessor, OpenInferenceBatchSpanProcessor]) {
+    it(`${Inner.name} still sees a dropped span end, without exporting it`, async (t) => {
+      // initialize()'s inner processor (OpenInference's) tracks each trace from a span's onStart
+      // until its onEnd, so a dropped span that never reached onEnd kept its trace tracked forever.
+      t.mock.method(console, 'warn', () => {}); // the unattributed-drop warning
+      exporter = new InMemorySpanExporter();
+      const inner = new Inner({ exporter });
+      provider = new NodeTracerProvider();
+      provider.addSpanProcessor(
+        new TraceRootSpanProcessor(inner, {
+          dropSpansWithoutProjectId: true,
+          exportSpan: (span) => span.name !== 'Sandbox.refreshData',
+        }),
+      );
+      const tracer = provider.getTracer('test');
+      tracer.startSpan('no-project').end();
+      const span = tracer.startSpan('Sandbox.refreshData');
+      span.setAttribute('traceroot.project_id', 'proj-1');
+      span.end();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      assert.equal((inner as any).aggregateManager.traceAggregates.size, 0);
+      await inner.forceFlush();
+      assert.equal(exporter.getFinishedSpans().length, 0);
+    });
+  }
 
   it('a throwing predicate exports the span rather than failing the host', () => {
     register(() => {
