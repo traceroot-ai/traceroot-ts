@@ -41,6 +41,7 @@ import {
 import { CancelledError, isDatasetSnapshot } from './engine';
 import { PlatformTransport, ScorerSpec } from './platform';
 import { describeScorers } from './scorers';
+import { EvalCompletionError } from './transport';
 
 export const EVAL_API_VERSION = 1;
 export function capabilities(): Record<string, boolean> {
@@ -649,6 +650,8 @@ async function runOne(
   if (options.timeout != null) overrides.timeout = options.timeout;
 
   let cancelled = false;
+  // Set when every case ran but TraceRoot didn't close the run: it is saved, then still fails.
+  let closeFailure: EvalCompletionError | undefined;
   let result: EvalRunResult;
   try {
     result = await evaluation.run(overrides);
@@ -663,6 +666,11 @@ async function runOne(
         uploadState: ce?.uploadState,
         usageCaptured: ce?.usageCaptured,
       });
+    } else if (err instanceof EvalCompletionError && err.result !== undefined) {
+      // The engine's own finished run (its dataset ref, counts and scores), not one rebuilt from
+      // the collected cases: only its close failed.
+      closeFailure = err;
+      result = err.result;
     } else {
       throw err;
     }
@@ -672,23 +680,29 @@ async function runOne(
   let artifact: Record<string, unknown> | null = null;
   if (!options.no_artifact) {
     const [runPath, casesPath] = artifactPaths(options, result.localRunId);
-    artifact = writeArtifacts(
-      result,
-      runPath,
-      casesPath,
-      {
-        status,
-        runMode,
-        isFinal,
-        sampleCount: chosen !== null ? chosen.size : null,
-        sampleSeed: chosen !== null ? seed : null,
-        candidateVersion,
-        createdAt,
-        maxPayloadBytes:
-          options.max_payload_bytes != null ? Number(options.max_payload_bytes) : null,
-      },
-      policy,
-    );
+    try {
+      artifact = writeArtifacts(
+        result,
+        runPath,
+        casesPath,
+        {
+          status,
+          runMode,
+          isFinal,
+          sampleCount: chosen !== null ? chosen.size : null,
+          sampleSeed: chosen !== null ? seed : null,
+          candidateVersion,
+          createdAt,
+          maxPayloadBytes:
+            options.max_payload_bytes != null ? Number(options.max_payload_bytes) : null,
+        },
+        policy,
+      );
+    } catch (writeError) {
+      // The write error is the failure, but it mustn't hide that TraceRoot didn't close the run.
+      if (closeFailure) throw alsoUnfinalized(writeError, closeFailure);
+      throw writeError;
+    }
   }
 
   emitter.emit({
@@ -697,7 +711,9 @@ async function runOne(
     status,
     created_at: createdAt,
     local_run_id: result.localRunId,
-    run_id: result.runId,
+    // Null when every case ran but TraceRoot failed to confirm closing the run, which the `fatal`
+    // event then reports. The run's file keeps the id it registered under.
+    run_id: closeFailure ? null : result.runId,
     dataset: {
       dataset_id: result.dataset?.datasetId ?? null,
       dataset_version_id: result.dataset?.datasetVersionId ?? null,
@@ -710,6 +726,32 @@ async function runOne(
     artifact,
   });
   if (cancelled) throw new CancelledError();
+  // Reported as `fatal`, which names the run saved above (see main).
+  if (closeFailure) throw closeFailure;
+}
+
+/** Reports the failed write of a run TraceRoot didn't close: the write error's name, message and
+ *  `code`, with the close failure's message added and the close failure as `cause` (parity with
+ *  Python's `raise … from`). It's a new error, because the write error can be anything a score's
+ *  `toJSON` throws, and a frozen error or a DOMException doesn't take another message. */
+function alsoUnfinalized(writeError: unknown, closeFailure: EvalCompletionError): Error {
+  const report = (message: string): NodeJS.ErrnoException =>
+    new Error(
+      `${message}; the run also couldn't be finalized on TraceRoot: ${closeFailure.message}`,
+      { cause: closeFailure },
+    );
+  try {
+    if (writeError instanceof Error) {
+      const { name, message, code } = writeError as NodeJS.ErrnoException;
+      const err = report(message);
+      err.name = `${name}`;
+      if (code !== undefined) err.code = code;
+      return err;
+    }
+  } catch {
+    /* it can't be read: fmt says so */
+  }
+  return report(fmt(writeError));
 }
 
 function partialResult(
@@ -768,7 +810,12 @@ function artifactPaths(options: RunnerOptions, localRunId: string): [string, str
 }
 
 function fmt(exc: unknown): string {
-  return exc instanceof Error ? `${exc.name}: ${exc.message}` : String(exc);
+  try {
+    return exc instanceof Error ? `${exc.name}: ${exc.message}` : String(exc);
+  } catch {
+    // User code can throw a value that raises when read, and reporting it mustn't raise too.
+    return "an error that can't be read";
+  }
 }
 
 /** Drain the span exporter before the process goes away. A no-op in local-only mode (export
@@ -808,7 +855,17 @@ export async function main(argv?: string[]): Promise<number> {
     const cancelled = await runSuite(paths, options, emitter, controller.signal, saveNow.signal);
     if (cancelled || signalled) return 130;
   } catch (exc) {
-    emitter.emit({ type: 'fatal', kind: 'harness_error', message: fmt(exc) });
+    const fatal: Record<string, unknown> = {
+      type: 'fatal',
+      kind: 'harness_error',
+      message: fmt(exc),
+    };
+    // A run whose close failed reaches here only once runOne has saved it and reported it with
+    // `evaluation_completed`, so the failure names that run.
+    if (exc instanceof EvalCompletionError && exc.result !== undefined) {
+      fatal['local_run_id'] = exc.result.localRunId;
+    }
+    emitter.emit(fatal);
   } finally {
     // Every return path flushes first: each result carries a trace_id, so a span left unbatched
     // at hard exit (process.exit skips the beforeExit auto-flush) is a run whose trace drill-down
