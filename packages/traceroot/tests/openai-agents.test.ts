@@ -9,6 +9,7 @@ import {
   OpenAIAgentsProcessor,
   wireOpenAIAgentsProcessor,
 } from '../src/openai-agents';
+import { setIntegrationProvider } from '../src/integration-tracer';
 import type { SpanData } from '@openai/agents';
 
 describe('getSpanName()', () => {
@@ -208,6 +209,31 @@ describe('OpenAIAgentsProcessor', () => {
     trace.disable();
     context.disable();
     propagation.disable();
+  });
+
+  it('writes to the integration provider set when a span starts, not when it was made', async () => {
+    const first = new InMemorySpanExporter();
+    const firstProvider = new NodeTracerProvider();
+    firstProvider.addSpanProcessor(new SimpleSpanProcessor(first));
+    const next = new InMemorySpanExporter();
+    const nextProvider = new NodeTracerProvider();
+    nextProvider.addSpanProcessor(new SimpleSpanProcessor(next));
+    setIntegrationProvider(firstProvider);
+    const made = new OpenAIAgentsProcessor();
+    setIntegrationProvider(nextProvider);
+    try {
+      await made.onTraceStart(mockTrace);
+      await made.onTraceEnd(mockTrace);
+      assert.equal(first.getFinishedSpans().length, 0);
+      assert.deepEqual(
+        next.getFinishedSpans().map((s) => s.name),
+        ['Test Workflow'],
+      );
+    } finally {
+      setIntegrationProvider(undefined);
+      await firstProvider.shutdown();
+      await nextProvider.shutdown();
+    }
   });
 
   it('onTraceStart/End creates a root CHAIN span with the trace name', async () => {

@@ -13,6 +13,7 @@ import {
   type Tracer,
 } from '@opentelemetry/api';
 import { OI_OUTPUT_VALUE } from './constants';
+import { getIntegrationTracer } from './integration-tracer';
 import {
   TRACER_NAME,
   resolveConfig,
@@ -149,7 +150,7 @@ interface RunState {
 function tracer(): Pick<Tracer, 'startSpan'> {
   return {
     startSpan: (name, options, ctx) =>
-      trace.getTracer(TRACER_NAME, SDK_VERSION).startSpan(name, options, ctx),
+      getIntegrationTracer(TRACER_NAME, SDK_VERSION).startSpan(name, options, ctx),
   };
 }
 

@@ -1,5 +1,5 @@
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
-import type { Context, Span as OTelSpan } from '@opentelemetry/api';
+import type { Context, Span as OTelSpan, Tracer } from '@opentelemetry/api';
 import type { SpanData } from '@openai/agents';
 import {
   AGENT_NAME,
@@ -12,6 +12,7 @@ import {
   SPAN_METADATA,
   TOOL_NAME,
 } from './constants';
+import { getIntegrationTracer } from './integration-tracer';
 
 // Structural mirrors of the public read-surface of @openai/agents `Span` and `Trace`.
 // We can't use the SDK class types directly because they hold their state in
@@ -149,7 +150,11 @@ export function getSpanAttributes(data: SpanData): Record<string, string | numbe
 export class OpenAIAgentsProcessor {
   private readonly spanMap = new Map<string, OTelSpan>();
   private readonly ctxMap = new Map<string, Context>();
-  private readonly tracer = trace.getTracer('@traceroot-ai/openai-agents');
+  // Resolved at each span, as pi.ts does: a tracer taken once would keep writing to a provider that
+  // shutdown() has closed, after a later initialize().
+  private get tracer(): Tracer {
+    return getIntegrationTracer('@traceroot-ai/openai-agents');
+  }
 
   async onTraceStart(t: OpenAIAgentsTrace): Promise<void> {
     const span = this.tracer.startSpan(t.name ?? 'Agent workflow', {
