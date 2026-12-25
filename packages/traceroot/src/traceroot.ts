@@ -227,9 +227,9 @@ export class TraceRoot {
     return {
       apiKey: apiKey ?? _apiKey ?? process.env['TRACEROOT_API_KEY'] ?? '',
       baseUrl: (
-        baseUrl ??
-        _baseUrl ??
-        process.env['TRACEROOT_HOST_URL'] ??
+        baseUrl ||
+        _baseUrl ||
+        process.env['TRACEROOT_HOST_URL'] ||
         DEFAULT_BASE_URL
       ).replace(/\/$/, ''),
     };
@@ -294,8 +294,8 @@ export class TraceRoot {
     );
 
     const baseUrl = (
-      options.baseUrl ??
-      process.env['TRACEROOT_HOST_URL'] ??
+      options.baseUrl ||
+      process.env['TRACEROOT_HOST_URL'] ||
       DEFAULT_BASE_URL
     ).replace(/\/$/, '');
 
