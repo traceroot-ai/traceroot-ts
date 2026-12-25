@@ -1706,4 +1706,224 @@ describe('Claude Agent SDK instrumentation', () => {
       });
     });
   });
+
+  describe('denied tool calls', () => {
+    // A message, or something that happens between two messages, such as a hook.
+    type Step = object | ((params: QueryParams) => unknown);
+    const STOPPED = "The user doesn't want to proceed with this tool use.";
+
+    const start =
+      (id: string, name = 'Bash', agentId?: string): Step =>
+      (params: QueryParams) =>
+        runHooks(params, 'PreToolUse', { tool_name: name, tool_input: {}, agent_id: agentId }, id);
+    const finish =
+      (id: string, event: string, input: HookInput): Step =>
+      (params: QueryParams) =>
+        runHooks(params, event, input, id);
+    const results = (blocks: unknown, rest: object = {}) => ({
+      type: 'user',
+      message: { role: 'user', content: blocks },
+      parent_tool_use_id: null,
+      ...rest,
+    });
+    const refused = (id: string, content: unknown) => ({
+      type: 'tool_result',
+      tool_use_id: id,
+      content,
+      is_error: true,
+    });
+
+    async function run(steps: Step[], error?: Error) {
+      const sdk = {
+        async *query(params: QueryParams) {
+          for (const step of steps) {
+            if (typeof step === 'function') await step(params);
+            else yield step;
+          }
+          if (error) throw error;
+        },
+      };
+      wireClaudeAgentSDKInstrumentation(sdk);
+      await exhaustQuery(sdk);
+      return exporter.getFinishedSpans();
+    }
+
+    // Id, status code, status message and output of each tool span, in the order they ended.
+    const tools = (spans = exporter.getFinishedSpans()) =>
+      spans
+        .filter((s) => s.attributes['openinference.span.kind'] === 'TOOL')
+        .map((s) => [
+          s.attributes['gen_ai.tool.call.id'],
+          s.status.code,
+          s.status.message,
+          s.attributes['output.value'],
+        ]);
+
+    it('ends a denied call with the reason when the denial arrives', async () => {
+      let afterDenial: unknown;
+      let deniedAt = 0;
+      const spans = await run([
+        start('denied'),
+        start('running'),
+        results([refused('denied', 'Ask finance first.')]),
+        async () => {
+          afterDenial = tools();
+          deniedAt = Date.now();
+          await sleep(20);
+        },
+        finish('running', 'PostToolUse', { tool_response: 'fine' }),
+        // Claude tries again, and this time it may.
+        start('retry'),
+        finish('retry', 'PostToolUse', { tool_response: 'done' }),
+        { type: 'result', subtype: 'success', permission_denials: [{ tool_use_id: 'denied' }] },
+      ]);
+
+      const denied = ['denied', 2, 'Ask finance first.', 'Ask finance first.'];
+      assert.deepEqual(afterDenial, [denied]);
+      assert.deepEqual(tools(spans), [
+        denied,
+        ['running', 1, undefined, 'fine'],
+        ['retry', 1, undefined, 'done'],
+      ]);
+      const span = spans.find((s) => s.attributes['gen_ai.tool.call.id'] === 'denied')!;
+      assert.ok(spanEndMs(span) <= deniedAt + 1);
+      // The app shows the type next to the reason.
+      const [exception] = span.events;
+      assert.equal(exception?.attributes?.['exception.type'], 'Error');
+      assert.equal(exception?.attributes?.['exception.message'], 'Ask finance first.');
+    });
+
+    it('ends a call that is denied inside a subagent under that subagent', async () => {
+      const spans = await run([
+        start('agent', 'Agent'),
+        (params: QueryParams) =>
+          runHooks(params, 'SubagentStart', { agent_id: 'a1', agent_type: 'x' }, 'agent'),
+        start('denied', 'Write', 'a1'),
+        results([refused('denied', 'No.')], { parent_tool_use_id: 'agent' }),
+        finish('agent', 'PostToolUse', { tool_response: { content: 'done' } }),
+      ]);
+
+      const denied = spans.find((s) => s.attributes['gen_ai.tool.call.id'] === 'denied')!;
+      const subagent = spans.find((s) => s.name === 'Subagent')!;
+      assert.equal(denied.parentSpanId, subagent.spanContext().spanId);
+      assert.deepEqual(tools(spans)[0], ['denied', 2, 'No.', 'No.']);
+      assert.ok(spanEndMs(denied) <= spanEndMs(subagent));
+    });
+
+    it('puts a subagent under the call that started it, not under one denied before', async () => {
+      const spans = await run([
+        start('denied', 'Agent'),
+        results([refused('denied', 'No.')]),
+        start('agent', 'Agent'),
+        (params: QueryParams) => runHooks(params, 'SubagentStart', { agent_id: 'a1' }, 'raw-id'),
+        finish('agent', 'PostToolUse', { tool_response: { content: 'done' } }),
+      ]);
+
+      const agent = spans.find((s) => s.attributes['gen_ai.tool.call.id'] === 'agent')!;
+      const subagent = spans.find((s) => s.name === 'Subagent')!;
+      assert.equal(subagent.parentSpanId, agent.spanContext().spanId);
+    });
+
+    it('keeps what the hooks recorded for calls that ran', async () => {
+      const ok = { type: 'tool_result', content: 'text for the model' };
+      const spans = await run([
+        start('failed'),
+        finish('failed', 'PostToolUseFailure', { error: 'Exit code 3' }),
+        results([refused('failed', 'Exit code 3, with more for the model')]),
+        start('ok'),
+        finish('ok', 'PostToolUse', { tool_response: { stdout: 'fine' } }),
+        results([{ ...ok, tool_use_id: 'ok', is_error: false }]),
+        // Older Agent SDK versions send a result before they run its hook.
+        start('late-hook'),
+        results([{ ...ok, tool_use_id: 'late-hook', is_error: false }]),
+        finish('late-hook', 'PostToolUse', { tool_response: { stdout: 'late' } }),
+        // The call goes on after this result.
+        start('detached'),
+        results([{ ...ok, tool_use_id: 'detached' }], {
+          tool_use_result: { detachedToolCall: true },
+        }),
+        finish('detached', 'PostToolUse', { tool_response: 'found' }),
+      ]);
+
+      assert.deepEqual(tools(spans), [
+        ['failed', 2, 'Exit code 3', undefined],
+        ['ok', 1, undefined, '{"stdout":"fine"}'],
+        ['late-hook', 1, undefined, '{"stdout":"late"}'],
+        ['detached', 1, undefined, 'found'],
+      ]);
+    });
+
+    it('tells a denied call from the running ones that its interrupt stops', async () => {
+      let deniedAt = 0;
+      const stopped = { tool_use_result: 'User rejected tool use' };
+      const spans = await run([
+        start('running'),
+        start('denied'),
+        results([refused('denied', STOPPED)], stopped),
+        results([refused('running', STOPPED)], stopped),
+        async () => {
+          deniedAt = Date.now();
+          await sleep(20);
+        },
+        {
+          type: 'result',
+          subtype: 'error_during_execution',
+          permission_denials: [{ tool_use_id: 'denied' }],
+        },
+      ]);
+
+      assert.deepEqual(tools(spans), [
+        ['denied', 2, STOPPED, STOPPED],
+        ['running', 1, undefined, undefined],
+      ]);
+      const span = spans.find((s) => s.attributes['gen_ai.tool.call.id'] === 'denied')!;
+      assert.ok(spanEndMs(span) <= deniedAt + 1);
+    });
+
+    it('leaves calls without a result to the end of the query', async () => {
+      const denials = { permission_denials: [{ tool_use_id: 'running' }, null, {}] };
+      await assert.rejects(
+        run(
+          [
+            start('running'),
+            { type: 'result', subtype: 'error_max_budget_usd', ...denials },
+            { type: 'result', subtype: 'success', permission_denials: 'none' },
+          ],
+          new Error('Reached maximum budget'),
+        ),
+      );
+
+      assert.deepEqual(tools(), [['running', 2, 'Reached maximum budget', undefined]]);
+    });
+
+    it('takes denials of any shape', async () => {
+      const long = 'R'.repeat(200_000);
+      const parts = [{ type: 'text', text: 'No.' }];
+      const circular: Record<string, unknown> = {};
+      circular.self = circular;
+      const frozen = results(Object.freeze([Object.freeze(refused('frozen', 'No.'))]));
+      Object.freeze(frozen.message);
+      const spans = await run([
+        ...['long', 'array', 'empty', 'none', 'circular', 'frozen'].map((id) => start(id)),
+        results('a plain text message'),
+        results(undefined),
+        results([null, 'text', { type: 'text', text: 'hi' }, { type: 'tool_result' }]),
+        results([refused('unknown', 'No.'), { ...refused('x', 'No.'), tool_use_id: undefined }]),
+        results([refused('long', long), refused('array', parts), refused('empty', '')]),
+        results([refused('none', undefined), refused('circular', circular)]),
+        Object.freeze(frozen),
+        // A repeated result changes nothing.
+        results([refused('long', 'again')]),
+      ]);
+
+      assert.deepEqual(tools(spans), [
+        ['long', 2, long, long],
+        ['array', 2, JSON.stringify(parts), JSON.stringify(parts)],
+        ['empty', 2, '', ''],
+        ['none', 2, undefined, undefined],
+        ['circular', 2, undefined, undefined],
+        ['frozen', 2, 'No.', 'No.'],
+      ]);
+    });
+  });
 });
