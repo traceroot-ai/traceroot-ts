@@ -87,6 +87,48 @@ describe('TraceRootSpanProcessor', () => {
     assert.equal(exporter.getFinishedSpans().length, 1);
   });
 
+  it('removes Temporal payload fields from the exported span without mutating the original', () => {
+    let exported: import('@opentelemetry/sdk-trace-base').ReadableSpan | undefined;
+    const inner = {
+      onStart: () => {},
+      onEnd: (span: import('@opentelemetry/sdk-trace-base').ReadableSpan) => {
+        exported = span;
+      },
+      forceFlush: () => Promise.resolve(),
+      shutdown: () => Promise.resolve(),
+    } as unknown as SpanProcessor;
+    const attributes = {
+      workflowId: 'workflow-123',
+      workflowType: 'ProcessOrder',
+      memo: { customer: 'sensitive' },
+      searchAttributes: { account: 'sensitive' },
+      typedSearchAttributes: { account: 'sensitive' },
+      lastResult: { secret: 'sensitive' },
+      lastFailure: { message: 'sensitive' },
+    } as unknown as Attributes;
+    const original = {
+      attributes,
+      spanContext: () => ({ spanId: 'span-123' }),
+    } as unknown as import('@opentelemetry/sdk-trace-base').ReadableSpan;
+
+    new TraceRootSpanProcessor(inner).onEnd(original);
+
+    assert.ok(exported);
+    assert.notEqual(exported, original);
+    assert.equal(exported.attributes.workflowId, 'workflow-123');
+    assert.equal(exported.attributes.workflowType, 'ProcessOrder');
+    for (const key of [
+      'memo',
+      'searchAttributes',
+      'typedSearchAttributes',
+      'lastResult',
+      'lastFailure',
+    ]) {
+      assert.equal(Object.hasOwn(exported.attributes, key), false, `${key} should be removed`);
+      assert.equal(Object.hasOwn(original.attributes, key), true, `${key} should remain on input`);
+    }
+  });
+
   describe('span path propagation', () => {
     it('root span gets path containing only its own name', async () => {
       const tracer = trace.getTracer('test');
