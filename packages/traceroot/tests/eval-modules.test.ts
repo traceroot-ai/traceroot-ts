@@ -160,6 +160,16 @@ describe('provenance (machine-independent)', () => {
     assert.deepEqual(meta!.ci, { provider: 'github', build_id: '9' });
   });
 
+  it('a CI flag set to a false value is not CI', () => {
+    const ci = (extra: Record<string, string>) =>
+      collectRunProvenance(undefined, { env: stubEnv(extra), detectDirty: false })!.ci;
+    for (const CI of ['true', '1']) assert.deepEqual(ci({ CI }), { provider: 'ci' });
+    for (const CI of ['false', 'False', '0', 'no', 'off', ' false ', '']) {
+      assert.equal(ci({ CI }), undefined, `CI=${CI}`);
+    }
+    assert.deepEqual(ci({ GITHUB_ACTIONS: 'false', CI: 'true' }), { provider: 'ci' });
+  });
+
   it('a stubbed git context yields exactly the git block, and no CI block off CI', () => {
     const meta = collectRunProvenance(undefined, { env: stubEnv(), detectDirty: false });
     assert.deepEqual(meta, { git: STUB_GIT }); // ref is an OID -> also reported as commit
