@@ -108,6 +108,10 @@ describe('the judge span carries token counts on the default dispatch', () => {
     assert.equal(attrs['llm.token_count.total'], 132);
     assert.equal(attrs['llm.token_count.prompt_details.cache_read'], 20);
     assert.equal(attrs['llm.token_count.prompt_details.cache_creation'], 5);
+    // Ingest prices the counts only when the span names its model outside the metadata JSON.
+    assert.equal(attrs['llm.model_name'], 'claude-sonnet-5');
+    assert.equal(attrs['traceroot.llm.model'], 'claude-sonnet-5');
+    assert.equal(attrs['traceroot.span.metadata'], '{"model":"claude-sonnet-5"}');
   });
 
   it('openai usage lands on the judge span too', async () => {
@@ -130,6 +134,8 @@ describe('the judge span carries token counts on the default dispatch', () => {
     // No cache detail reported by the provider -> no cache attributes invented.
     assert.equal(attrs['llm.token_count.prompt_details.cache_read'], undefined);
     assert.equal(attrs['llm.token_count.prompt_details.cache_creation'], undefined);
+    assert.equal(attrs['llm.model_name'], 'gpt-5');
+    assert.equal(attrs['traceroot.llm.model'], 'gpt-5');
   });
 
   it('a provider that reports no usage records no token attributes', async () => {
@@ -144,6 +150,9 @@ describe('the judge span carries token counts on the default dispatch', () => {
     await judge(ctx);
     const attrs = judgeSpan('nousage').attributes;
     for (const k of Object.keys(attrs)) assert.ok(!k.startsWith('llm.token_count.'), k);
+    // A model without counts would make ingest estimate tokens from the text instead.
+    assert.equal(attrs['llm.model_name'], undefined);
+    assert.equal(attrs['traceroot.llm.model'], undefined);
   });
 
   it('a user-supplied complete (text only) still works and records no token attributes', async () => {
@@ -160,6 +169,8 @@ describe('the judge span carries token counts on the default dispatch', () => {
     for (const k of Object.keys(span.attributes)) {
       assert.ok(!k.startsWith('llm.token_count.'), k);
     }
+    assert.equal(span.attributes['llm.model_name'], undefined);
+    assert.equal(span.attributes['traceroot.llm.model'], undefined);
     // The span is still the judge's LLM span: prompt in, response out.
     assert.match(String(span.attributes['output.value']), /0\.25/);
   });
