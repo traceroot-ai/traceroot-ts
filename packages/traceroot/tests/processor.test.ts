@@ -891,6 +891,7 @@ describe('TraceRootSpanProcessor redact', () => {
       'traceroot.sdk.name',
       'traceroot.sdk.version',
       'traceroot.source',
+      'traceroot.span.cancelled',
       'traceroot.span.ids_path',
       'traceroot.span.path',
       'traceroot.span.tags',
