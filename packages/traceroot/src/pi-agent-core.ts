@@ -20,6 +20,7 @@ import {
   openRootSpan,
   stampRootOutput,
   finalizeRootSpan,
+  runFailure,
   openLlmSpan,
   closeLlmSpan,
   openToolSpan,
@@ -141,6 +142,8 @@ interface RunState {
   // Set when a later prompt() on the same Agent took over: the root is already
   // ended, so this run's own settle path must not touch it again.
   superseded?: boolean;
+  /** Why the run failed, read from its final assistant message at agent_end. */
+  failure?: string;
 }
 
 // resolve at use, never capture: TraceRoot.shutdown() calls trace.disable(), which
@@ -299,6 +302,7 @@ function handlePiAgentCoreEvent(
     }
     case 'agent_end': {
       sweepRunState(state);
+      state.failure = runFailure(event.messages);
       // Without an own AGENT span the answer belongs to the host's span, which
       // the host records itself.
       if (state.root) stampRootOutput(state.root, event.messages, config.captureContent);
@@ -427,7 +431,11 @@ export function instrumentPiAgentCore(sdk: unknown, config: PiAgentCoreConfig = 
     }
     return result.then(
       (value) => {
-        finalize({ code: SpanStatusCode.OK });
+        finalize(
+          state.failure === undefined
+            ? { code: SpanStatusCode.OK }
+            : { code: SpanStatusCode.ERROR, message: state.failure },
+        );
         return value;
       },
       (err: unknown) => {
