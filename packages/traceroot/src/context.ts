@@ -9,7 +9,7 @@ import {
   TRACE_METADATA,
 } from './constants';
 import { wrapSpan, type Span } from './spans';
-import { applyUsage, applyModel, applyIO } from './attributes';
+import { applyUsage, applyModel, applyIO, trySerialize } from './attributes';
 import type { TokenUsage } from './types';
 
 /**
@@ -46,11 +46,8 @@ export function updateCurrentSpan(attrs: {
   }
   applyIO(span, { input: attrs.input, output: attrs.output });
   if (attrs.metadata !== undefined) {
-    try {
-      span.setAttribute(SPAN_METADATA, JSON.stringify(attrs.metadata));
-    } catch {
-      /* non-serializable */
-    }
+    const s = trySerialize(attrs.metadata);
+    if (s !== undefined) span.setAttribute(SPAN_METADATA, s);
   }
   if (attrs.model !== undefined || attrs.modelParameters !== undefined) {
     applyModel(span, attrs.model, attrs.modelParameters);
@@ -58,11 +55,8 @@ export function updateCurrentSpan(attrs: {
   if (attrs.usage !== undefined) applyUsage(span, attrs.usage);
   if (attrs.cost !== undefined) span.setAttribute(OI_LLM_COST_TOTAL, attrs.cost);
   if (attrs.prompt !== undefined) {
-    try {
-      span.setAttribute(LLM_PROMPT, JSON.stringify(attrs.prompt));
-    } catch {
-      /* non-serializable */
-    }
+    const s = trySerialize(attrs.prompt);
+    if (s !== undefined) span.setAttribute(LLM_PROMPT, s);
   }
   if (attrs.attributes !== undefined) span.setAttributes(attrs.attributes);
 }
@@ -94,11 +88,8 @@ export function updateCurrentTrace(attrs: {
     }
   }
   if (attrs.metadata !== undefined) {
-    try {
-      span.setAttribute(TRACE_METADATA, JSON.stringify(attrs.metadata));
-    } catch {
-      /* non-serializable */
-    }
+    const s = trySerialize(attrs.metadata);
+    if (s !== undefined) span.setAttribute(TRACE_METADATA, s);
   }
 }
 
