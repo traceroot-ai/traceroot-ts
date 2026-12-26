@@ -662,6 +662,7 @@ async function runOne(
         runId: ce?.runId,
         uploadState: ce?.uploadState,
         usageCaptured: ce?.usageCaptured,
+        caseCount: ce?.caseCount,
       });
     } else {
       throw err;
@@ -721,6 +722,7 @@ function partialResult(
     runId?: string | null;
     uploadState?: UploadState;
     usageCaptured?: boolean;
+    caseCount?: number;
   },
 ): EvalRunResult {
   const data = evaluation.dataset;
@@ -743,7 +745,7 @@ function partialResult(
     datasetId,
     revision,
     datasetVersionId: versionId,
-    caseCount: collected.length,
+    caseCount: run?.caseCount ?? collected.length,
   };
   return makeRunResult(
     evaluation.name,
