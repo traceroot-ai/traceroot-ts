@@ -8,7 +8,7 @@ import {
   evaluateAsync as _evaluateAsync,
   FakeTransport,
 } from '../src/eval';
-import type { ScorerContext, Score } from '../src/eval';
+import type { DatasetSnapshot, EvalCase, ScorerContext, Score } from '../src/eval';
 
 // Cloud-only: a run always reports. These engine tests don't care about the wire, so default
 // a non-network FakeTransport when the test doesn't pass one.
@@ -226,4 +226,107 @@ describe('data coercion and config errors', () => {
       await assert.rejects(() => evaluate(opts as never));
     });
   }
+});
+
+describe('the revision recorded for a DatasetSnapshot', () => {
+  /** Cases whose canonical form isn't what plain JSON would write. */
+  function tickets(): Dataset {
+    const d = new Dataset('tickets');
+    d.add('où est ma commande ? 🚚', { expected: 'orders', metadata: { must_mention: 'orders' } });
+    d.add({ temperature: 0.1 + 0.2, top_p: 1.0, eps: 1e-7, zero: -0 }, { expected: 1e21 });
+    d.add(
+      { when: new Date('2020-01-01T12:00:00.000Z'), tags: new Set(['b', 'a']), gone: undefined },
+      { metadata: { raw: Uint8Array.from([104, 105]), by: new Map([['é', 1.5]]) } },
+    );
+    return d;
+  }
+  const recorded = async (dataset: EvalOpts['dataset'], select?: EvalOpts['select']) => {
+    const result = await evaluate({ name: 'r', dataset, task: echo, scorers: [exact], select });
+    return result.dataset!.revision;
+  };
+  /** A copy of `snapshot` whose first case has other metadata: it keeps the `revision` field. */
+  const edited = (snapshot: DatasetSnapshot, metadata: EvalCase['metadata']): DatasetSnapshot => ({
+    ...snapshot,
+    cases: snapshot.cases.map((c, i) => (i === 0 ? { ...c, metadata } : c)),
+  });
+
+  it('is the snapshot revision, as for its Dataset, with and without select', async () => {
+    const snapshot = tickets().snapshot();
+    const first = (c: EvalCase) => c.id === snapshot.cases[0].id;
+    assert.equal(await recorded(snapshot), snapshot.revision);
+    assert.equal(await recorded(snapshot, first), snapshot.revision);
+    assert.equal(await recorded(tickets()), snapshot.revision);
+    assert.equal(await recorded(tickets(), first), snapshot.revision);
+    // A copy whose cases are the same is the same dataset.
+    const same = edited(snapshot, snapshot.cases[0].metadata);
+    assert.equal(await recorded({ ...same, name: 'renamed' }), snapshot.revision);
+  });
+
+  it('is the hash of its own cases when a copy edits one', async () => {
+    const snapshot = tickets().snapshot();
+    const copy = edited(snapshot, { must_mention: 'billing' });
+    assert.equal(copy.revision, snapshot.revision);
+
+    const revision = await recorded(copy);
+    assert.notEqual(revision, snapshot.revision);
+    // A Dataset holding the edited cases records the same one.
+    const dataset = tickets();
+    dataset.update(snapshot.cases[0].id!, { metadata: { must_mention: 'billing' } });
+    assert.equal(revision, dataset.snapshot().revision);
+    // The copy is what changed, not which of its cases ran.
+    assert.equal(await recorded(copy, (c) => c.id !== snapshot.cases[0].id), revision);
+  });
+
+  it('is the hash of the cases the run loads when a Dataset subclass gives others', async () => {
+    /** Adds a default to each case it gives, which its snapshot() doesn't know of. */
+    class WithDefaults extends Dataset {
+      constructor(readonly queue: string) {
+        super('tickets');
+        this.add('I forgot my password.');
+      }
+      override *[Symbol.iterator](): Iterator<EvalCase> {
+        for (const c of this.cases()) yield { ...c, metadata: { queue: this.queue } };
+      }
+    }
+    const account = new WithDefaults('account');
+    const billing = new WithDefaults('billing');
+    assert.equal(account.snapshot().revision, billing.snapshot().revision);
+    assert.notEqual(await recorded(account), await recorded(billing));
+
+    /** Keeps its first snapshot, whatever it holds later. */
+    class Cached extends Dataset {
+      private first?: DatasetSnapshot;
+      override snapshot(): DatasetSnapshot {
+        return (this.first ??= super.snapshot());
+      }
+    }
+    const cached = new Cached('tickets');
+    const { id } = cached.add('I forgot my password.', { metadata: { queue: 'account' } });
+    const before = await recorded(cached);
+    assert.equal(before, cached.snapshot().revision);
+    cached.update(id!, { metadata: { queue: 'billing' } });
+    assert.notEqual(await recorded(cached), before);
+  });
+
+  it('is the hash of the cases as select leaves them', async () => {
+    const snapshot = { ...tickets().snapshot(), cases: [{ input: 'hi', metadata: { n: 1 } }] };
+    const edit = (c: EvalCase) => {
+      c.metadata = { n: 2 };
+      return true;
+    };
+    assert.notEqual(await recorded(snapshot, edit), await recorded(snapshot));
+  });
+
+  it('fails before any case runs when the cases of a copy have no hash', async () => {
+    const copy = edited(tickets().snapshot(), { tokens: 10n });
+    const transport = new FakeTransport();
+    let ran = 0;
+    const task = () => (ran += 1);
+    await assert.rejects(
+      evaluate({ name: 'r', dataset: copy, task, scorers: [exact], transport }),
+      /the dataset's cases have no revision: .*'bigint' is not JSON-serializable/,
+    );
+    assert.equal(ran, 0);
+    assert.deepEqual(transport.calls, []);
+  });
 });

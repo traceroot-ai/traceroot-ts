@@ -92,7 +92,7 @@ function rejectSymbolKeys(v: object): void {
   }
 }
 
-function isPlainObject(v: object): boolean {
+export function isPlainObject(v: object): boolean {
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
 }

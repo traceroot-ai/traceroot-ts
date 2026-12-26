@@ -11,7 +11,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Dataset, PlatformDatasetSync } from '../src/eval';
+import { Dataset, evaluate, PlatformDatasetSync, pullDatasetVersion } from '../src/eval';
 
 const realFetch = globalThis.fetch;
 
@@ -105,6 +105,26 @@ describe('dataset push/pull round trip', () => {
       sync as unknown as { publishedRevision(d: string, v: string): Promise<string | null> }
     ).publishedRevision(snapshot.datasetId, 'dsv_1');
     assert.equal(pulled, snapshot.revision);
+  });
+
+  it('a run over a pulled snapshot records the revision that published it', async () => {
+    const published = makeDataset().snapshot();
+    await makeSync().pushDataset(published, null);
+    const opts = { datasetId: published.datasetId, apiKey: 'k', baseUrl: 'https://h' };
+    const pulled = await pullDatasetVersion('dsv_1', opts);
+    const run = (dataset: Parameters<typeof evaluate>[0]['dataset'], select?: () => boolean) =>
+      evaluate({ name: 'r', dataset, task: (x) => x, scorers: [() => 1], select, local: true });
+
+    let n = 0;
+    const firstOnly = () => n++ === 0;
+    for (const result of [
+      await run(pulled.snapshot()),
+      await run(pulled.snapshot(), firstOnly),
+      await run(pulled),
+      await run(published),
+    ]) {
+      assert.equal(result.dataset!.revision, published.revision);
+    }
   });
 
   it('a second push of unchanged content is a no-op and never prompts', async () => {
