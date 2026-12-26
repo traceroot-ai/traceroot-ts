@@ -101,6 +101,10 @@ function prepareUsageCapture(options: InitializeOptions): void {
     spanLimits: { attributeCountLimit: Infinity },
   });
   provider.addSpanProcessor(usageCollector);
+  // Closed to other processors: one added while a run has this provider as the global one would
+  // receive every LLM call the run makes, prompts included.
+  provider.addSpanProcessor = () =>
+    diag.warn('[traceroot] ignored a span processor added to the local usage-capture provider');
   _captureProvider = provider;
   if (globalTracerDelegate() !== NO_PROVIDER || contextManagerRegistered()) return;
   setIntegrationProvider(provider);
@@ -124,9 +128,13 @@ function prepareUsageCapture(options: InitializeOptions): void {
  * LLM calls, prompts included. That app's run stays suppressed and records no usage. So does the
  * run of an app that registered only a provider: it keeps the global slot, and the context manager
  * registered here makes the suppression reach it.
+ * No propagator is registered: a local run stays in-process, so its model calls carry no trace
+ * headers.
  */
 function registerUsageCapture(): void {
-  if (_captureProvider !== undefined && !contextManagerRegistered()) _captureProvider.register();
+  if (_captureProvider !== undefined && !contextManagerRegistered()) {
+    _captureProvider.register({ propagator: null });
+  }
 }
 
 export interface ExportTarget {
