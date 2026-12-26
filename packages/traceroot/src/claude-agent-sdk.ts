@@ -10,6 +10,7 @@ import {
   OI_TRACE_SESSION_ID,
   TOOL_NAME,
 } from './constants';
+import { getIntegrationTracer } from './integration-tracer';
 
 type ClaudeAgentSDKMessage = {
   type?: string;
@@ -727,11 +728,12 @@ function endInFlight(state: QueryState, status?: { code: SpanStatusCode; message
 function wrapQuery(
   original: NonNullable<ClaudeAgentSDKModule['query']>,
 ): NonNullable<ClaudeAgentSDKModule['query']> {
-  const tracer = trace.getTracer('@traceroot-ai/claude-agent-sdk');
-
   return function wrappedQuery(
     params: ClaudeAgentSDKQueryParams,
   ): AsyncIterable<ClaudeAgentSDKMessage> {
+    // Resolved per query, not when the module is wrapped: the module stays wrapped across
+    // shutdown() and a later initialize(), and the provider it was wrapped under is closed then.
+    const tracer = getIntegrationTracer('@traceroot-ai/claude-agent-sdk');
     const parentCtx = context.active();
 
     return {
