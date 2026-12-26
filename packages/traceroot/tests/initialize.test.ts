@@ -12,7 +12,8 @@ import {
 } from '../src/traceroot';
 import { TraceRootSpanProcessor } from '../src/processor';
 import { isInternalMode, withForcedTraceId } from '../src/trace-id';
-import { trace } from '@opentelemetry/api';
+import { context, propagation, ProxyTracerProvider, trace } from '@opentelemetry/api';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 
 describe('TraceRoot.initialize()', () => {
@@ -569,5 +570,110 @@ describe('TraceRoot.isTracingActive()', () => {
     await TraceRoot.shutdown();
     TraceRoot.initialize({ apiKey: 'test-key-2', disableBatch: true });
     assert.equal(TraceRoot.isTracingActive(), true);
+  });
+});
+
+describe("shutdown() and an app's own OpenTelemetry", () => {
+  afterEach(() => {
+    _resetForTesting();
+  });
+
+  /** The app's provider, with the names of the spans it exports. */
+  function appProvider(): { provider: NodeTracerProvider; exported: string[] } {
+    const exported: string[] = [];
+    const provider = new NodeTracerProvider();
+    provider.addSpanProcessor({
+      onStart: () => {},
+      onEnd: (span: ReadableSpan) => void exported.push(span.name),
+      forceFlush: async () => {},
+      shutdown: async () => {},
+    });
+    return { provider, exported };
+  }
+
+  /** initialize() whose registration loses to the app's, without its warning in the output. */
+  function initializeRefused(): void {
+    const restore = console.error;
+    console.error = () => {};
+    try {
+      TraceRoot.initialize({ apiKey: 'test-key', disableBatch: true });
+    } finally {
+      console.error = restore;
+    }
+    assert.equal(TraceRoot.isTracingActive(), false);
+  }
+
+  it("keeps the app's provider, context manager and propagator when TraceRoot's registration was refused", async () => {
+    const { provider, exported } = appProvider();
+    provider.register();
+    initializeRefused();
+    await TraceRoot.shutdown();
+
+    const carrier: Record<string, string> = {};
+    await trace.getTracer('app').startActiveSpan('after shutdown', async (span) => {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      assert.equal(trace.getActiveSpan(), span, 'the active span survives an await');
+      propagation.inject(context.active(), carrier);
+      span.end();
+    });
+    assert.deepEqual(exported, ['after shutdown'], "the app's own tracing still works");
+    assert.match(carrier['traceparent'] ?? '', /^00-/, 'requests still carry the trace');
+  });
+
+  it("keeps the app's provider when the app registered only a provider", async () => {
+    const { provider, exported } = appProvider();
+    trace.setGlobalTracerProvider(provider);
+    initializeRefused();
+    await TraceRoot.shutdown();
+
+    trace.getTracer('app').startSpan('after shutdown').end();
+    assert.deepEqual(exported, ['after shutdown'], "the app's own tracing still works");
+  });
+
+  it('still releases the slot TraceRoot registered, so a provider registered next takes it', async () => {
+    TraceRoot.initialize({ apiKey: 'test-key', disableBatch: true });
+    assert.equal(TraceRoot.isTracingActive(), true);
+    await TraceRoot.shutdown();
+
+    const { provider, exported } = appProvider();
+    provider.register();
+    trace.getTracer('app').startSpan('next').end();
+    assert.deepEqual(exported, ['next']);
+  });
+});
+
+describe('shutdown() with both of its providers', () => {
+  afterEach(() => {
+    delete process.env['TRACEROOT_ENABLED'];
+    _resetForTesting();
+  });
+
+  it('shuts the capture provider down when the exporting one fails, and still rejects', async () => {
+    // A local run's disabled initialize() builds the capture provider; an exporting
+    // initialize() in the evaluation module adds the other one.
+    process.env['TRACEROOT_ENABLED'] = 'false';
+    TraceRoot._armUsageCapture();
+    TraceRoot.initialize({ instrumentModules: {} });
+    TraceRoot.initialize({ apiKey: 'test-key', enabled: true, disableBatch: true });
+    const exporting = (trace.getTracerProvider() as ProxyTracerProvider).getDelegate();
+    assert.ok(exporting instanceof NodeTracerProvider);
+
+    const proto = NodeTracerProvider.prototype;
+    const own = Object.getOwnPropertyDescriptor(proto, 'shutdown');
+    const original = proto.shutdown;
+    const shutDown: NodeTracerProvider[] = [];
+    proto.shutdown = function (this: NodeTracerProvider): Promise<void> {
+      if (this === exporting) return Promise.reject(new Error('export failed'));
+      shutDown.push(this);
+      return original.call(this);
+    };
+    try {
+      await assert.rejects(TraceRoot.shutdown(), /export failed/);
+    } finally {
+      if (own) Object.defineProperty(proto, 'shutdown', own);
+      else delete (proto as { shutdown?: unknown }).shutdown;
+    }
+    assert.equal(shutDown.length, 1, 'the capture provider was shut down');
+    assert.equal(TraceRoot.isInitialized(), false);
   });
 });

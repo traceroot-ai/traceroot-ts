@@ -4,6 +4,7 @@ import { context, propagation, trace } from '@opentelemetry/api';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { wireClaudeAgentSDKInstrumentation } from '../src/claude-agent-sdk';
+import { setIntegrationProvider } from '../src/integration-tracer';
 
 type HookInput = Record<string, unknown>;
 type HookCallback = (input: HookInput, toolUseId?: string) => Promise<Record<string, unknown>>;
@@ -650,6 +651,32 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.equal(bash.parentSpanId, query.spanContext().spanId);
     assert.notEqual(agent.parentSpanId, llm.spanContext().spanId);
     assert.notEqual(bash.parentSpanId, llm.spanContext().spanId);
+  });
+
+  it('writes each query to the integration provider set when it starts, not when wrapped', async () => {
+    const sdk = {
+      async *query(_params: QueryParams) {
+        yield { type: 'result', result: 'done', usage: { input_tokens: 1, output_tokens: 1 } };
+      },
+    };
+    const first = new InMemorySpanExporter();
+    const firstProvider = new NodeTracerProvider();
+    firstProvider.addSpanProcessor(new SimpleSpanProcessor(first));
+    const next = new InMemorySpanExporter();
+    const nextProvider = new NodeTracerProvider();
+    nextProvider.addSpanProcessor(new SimpleSpanProcessor(next));
+    setIntegrationProvider(firstProvider);
+    wireClaudeAgentSDKInstrumentation(sdk);
+    setIntegrationProvider(nextProvider);
+    try {
+      await exhaustQuery(sdk);
+      assert.equal(first.getFinishedSpans().length, 0);
+      assert.ok(next.getFinishedSpans().some((s) => s.name === 'ClaudeAgent.query'));
+    } finally {
+      setIntegrationProvider(undefined);
+      await firstProvider.shutdown();
+      await nextProvider.shutdown();
+    }
   });
 
   it('ends the query span when the wrapped query throws during iterator construction', async () => {
