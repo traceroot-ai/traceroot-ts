@@ -2,7 +2,7 @@
 // Parity with traceroot-py/traceroot/eval/types.py. Local-first: construction, mutation,
 // snapshotting, and serialization perform NO network I/O.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 
 import {
   CanonicalizationError,
@@ -173,6 +173,20 @@ export interface DatasetSnapshot {
  * `datasetVersionId` is set only when this mirrors a pushed/pulled remote version; changed
  * content under the same key becomes a new VERSION.
  */
+/** Write a payload-bearing dataset file with owner-only permissions, matching the
+ *  runner artifact path in runner.ts (atomicWrite, mode 0600). The write mode only
+ *  applies when the file is created, so chmod afterwards too: overwriting a
+ *  pre-existing world-readable file must tighten it as well. Best-effort, mirroring
+ *  atomicWrite (a no-op on platforms without POSIX modes). */
+function writePayloadFile(path: string, text: string): void {
+  writeFileSync(path, text, { mode: 0o600 });
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    /* best-effort */
+  }
+}
+
 export class Dataset {
   name: string;
   description: string | null;
@@ -395,9 +409,9 @@ export class Dataset {
       for (const c of this.casesById.values()) {
         lines.push(JSON.stringify(normalize({ type: 'case', ...c })));
       }
-      writeFileSync(path, lines.join('\n') + '\n');
+      writePayloadFile(path, lines.join('\n') + '\n');
     } else {
-      writeFileSync(path, JSON.stringify(normalize(this.toJSON())));
+      writePayloadFile(path, JSON.stringify(normalize(this.toJSON())));
     }
   }
 
