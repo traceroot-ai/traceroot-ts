@@ -1,5 +1,6 @@
 // src/instrumentation.ts
 import { createRequire } from 'node:module';
+import { trace, type ProxyTracerProvider, type TracerProvider } from '@opentelemetry/api';
 import { registerInstrumentations, type Instrumentation } from '@opentelemetry/instrumentation';
 import type { InitializeOptions } from './types';
 import { wireOpenAIAgentsProcessor } from './openai-agents';
@@ -26,6 +27,127 @@ const OPENINFERENCE_PACKAGES = {
 // registered. llmJudge reads this to avoid emitting its own LLM span when the provider call is
 // already traced (which would nest an LLM span inside an LLM span).
 const _instrumentedProviders = new Set<string>();
+
+/** The integrations one initialize() wired. Each makes model calls readable. */
+export interface WiredIntegrations {
+  /** How many were wired. */
+  count: number;
+  /** Whether one has patched a module yet. A module passed in `instrumentModules` is patched as it
+   *  is wired; an auto-wired require hook patches only once it fires, which it never does for a
+   *  module loaded as an ES module import. */
+  patched(): boolean;
+  /** Whether the app had already patched one of those modules and its calls don't reach `provider`.
+   *  Patching a module again does nothing, so its spans keep going where the app's instrumentation
+   *  sends them. */
+  missesCalls(provider: TracerProvider): boolean;
+}
+
+interface PatchableDefinition {
+  patch?: (this: unknown, exports: unknown, version?: string) => unknown;
+  files?: Array<{ patch: (this: unknown, exports: unknown, version?: string) => unknown }>;
+}
+
+// The modules TraceRoot patched, each with whether the app had patched it first. The answer is
+// kept, so a later initialize() that wires the module again gets the same one.
+const _patchedHere = new WeakMap<object, boolean>();
+
+const isObject = (value: unknown): value is object =>
+  (typeof value === 'object' || typeof value === 'function') && value !== null;
+
+/** Notes that TraceRoot is patching `module`, and returns whether the app already had.
+ *  `appPatched` is asked the first time, when the module carries no mark of its own. */
+function claimPatch(module: unknown, appPatched: () => boolean = () => false): boolean {
+  if (!isObject(module)) return appPatched();
+  let byTheApp = _patchedHere.get(module);
+  if (byTheApp === undefined) {
+    byTheApp =
+      (module as { openInferencePatched?: unknown }).openInferencePatched === true || appPatched();
+    _patchedHere.set(module, byTheApp);
+  }
+  return byTheApp;
+}
+
+// The instrumentation that patched a module of each package first, once watchInstrumentations() ran.
+const _firstPatcher = new Map<string, { tracerProvider?: TracerProvider }>();
+let _watching = false;
+
+/** Called before an eval run imports its modules: notes from now on which instrumentation patches a
+ *  library first. When that is the app's own, it is what says where the library's spans go. */
+export function watchInstrumentations(): void {
+  if (_watching) return;
+  _watching = true;
+  for (const [pkg, exportName] of Object.values(OPENINFERENCE_PACKAGES)) {
+    try {
+      const { prototype } = OPENINFERENCE_LOADERS[pkg]()[exportName] as {
+        prototype: { patch(...args: unknown[]): unknown };
+      };
+      const patch = prototype.patch;
+      prototype.patch = function (this: object, ...args) {
+        if (!_firstPatcher.has(pkg)) _firstPatcher.set(pkg, this);
+        return patch.apply(this as typeof prototype, args);
+      };
+    } catch {
+      // Not installed.
+    }
+  }
+}
+
+/** Whether the app's instrumentation of a package writes to `provider`. False when that isn't known:
+ *  the app patched it before anything watched, or with another copy of the package. */
+function appWritesTo(pkg: string, provider: TracerProvider): boolean {
+  const instrumentation = _firstPatcher.get(pkg);
+  if (instrumentation === undefined) return false;
+  const target = instrumentation.tracerProvider ?? trace.getTracerProvider();
+  const delegate = 'getDelegate' in target ? (target as ProxyTracerProvider).getDelegate() : target;
+  return delegate === provider;
+}
+
+/** Whether a package has patched any module. An ES module namespace can't carry the mark
+ *  {@link claimPatch} reads, so this is what tells that one was patched. */
+function packagePatched(pkg: string): boolean {
+  try {
+    const isPatched = OPENINFERENCE_LOADERS[pkg]?.().isPatched;
+    return typeof isPatched === 'function' && isPatched() === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Subclass an instrumentation so `onPatch` runs with the module whenever one of its module hooks
+ *  patches one. Same seam as the Anthropic fallback: the definitions returned by init(). */
+function withPatchSignal(
+  Base: InstrumentationCtor,
+  onPatch: (module: unknown) => void,
+): InstrumentationCtor {
+  const Initializing = Base as unknown as new () => InstrumentationWithManualPatch & {
+    init(): unknown;
+  };
+  return class extends Initializing {
+    init(): unknown {
+      const definitions = super.init();
+      const list = (Array.isArray(definitions) ? definitions : [definitions]) as Array<
+        PatchableDefinition | undefined
+      >;
+      for (const definition of list) {
+        const patch = definition?.patch;
+        if (definition && patch) {
+          definition.patch = function (exports, version) {
+            onPatch(exports);
+            return patch.call(this, exports, version);
+          };
+        }
+        for (const file of definition?.files ?? []) {
+          const filePatch = file.patch;
+          file.patch = function (exports, version) {
+            onPatch(exports);
+            return filePatch.call(this, exports, version);
+          };
+        }
+      }
+      return definitions;
+    }
+  };
+}
 
 /** Whether the given provider key (e.g. 'anthropic', 'openAI') is currently instrumented. */
 export function isProviderInstrumented(provider: string): boolean {
@@ -78,13 +200,15 @@ function loadInstrumentation(pkg: string, exportName: string): InstrumentationCt
   }
 }
 
-const isObject = (value: unknown): value is object =>
-  (typeof value === 'object' && value !== null) || typeof value === 'function';
-
 interface KeptInstrumentation {
   instrumentation: InstrumentationWithManualPatch;
-  /** The modules this instance has patched through manuallyInstrument(), keyed by moduleKey(). */
-  patched: WeakSet<object>;
+  pkg: string;
+  /** The modules it patched through manuallyInstrument(), keyed by moduleKey(). */
+  manual: WeakSet<object>;
+  /** Whether one of its require hooks has patched a module. */
+  hookPatched: boolean;
+  /** Whether a module one of its require hooks patched had been patched by the app first. */
+  appPatched: boolean;
 }
 
 /**
@@ -121,7 +245,18 @@ function getInstrumentation(
   if (!entry) {
     const Ctor = loadInstrumentation(pkg, exportName);
     if (!Ctor) return undefined;
-    entry = { instrumentation: new Ctor(), patched: new WeakSet<object>() };
+    const kept: KeptInstrumentation = {
+      instrumentation: undefined as unknown as InstrumentationWithManualPatch,
+      pkg,
+      manual: new WeakSet(),
+      hookPatched: false,
+      appPatched: false,
+    };
+    kept.instrumentation = new (withPatchSignal(Ctor, (module) => {
+      kept.hookPatched = true;
+      if (claimPatch(module)) kept.appPatched = true;
+    }))();
+    entry = kept;
     _instrumentations.set(key, entry);
   }
   return entry;
@@ -134,68 +269,93 @@ function getInstrumentation(
  * - {}         -> no instrumentation
  * - { openAI } -> manual patch only the provided module refs
  *
- * Called by every TraceRoot.initialize(), including one after shutdown(). Each instrumentation
- * is built once and registered again on later calls, so it writes to the current provider.
+ * Called by every TraceRoot.initialize(), including one after shutdown(). The OpenInference
+ * instrumentations write to `tracerProvider`, or to the global provider without one. Each is built
+ * once and registered again on later calls, so it writes to the current provider.
  *
  * All OpenInference instrumentations are lazy-loaded via require() so that
  * missing peer dependencies don't crash initialization.
+ *
+ * Returns the integrations it wired.
  */
 export function wireInstrumentations(
   instrumentModules: InitializeOptions['instrumentModules'],
-): void {
+  tracerProvider?: TracerProvider,
+): WiredIntegrations {
   // Rebuilt on every call, so it names only what this initialize() wired.
   _instrumentedProviders.clear();
+
   if (instrumentModules === undefined) {
     // Auto-instrumentation via require-in-the-middle (CJS only).
     // ESM users must pass explicit module refs.
     const instrs: Instrumentation[] = [];
+    const entries: KeptInstrumentation[] = [];
     for (const [key, [pkg, exportName]] of Object.entries(OPENINFERENCE_PACKAGES)) {
       const entry = getInstrumentation(key, pkg, exportName);
       if (entry) {
         instrs.push(entry.instrumentation);
+        entries.push(entry);
         _instrumentedProviders.add(key);
       }
     }
     if (instrs.length > 0) {
-      registerInstrumentations({ instrumentations: instrs });
+      registerInstrumentations({ instrumentations: instrs, tracerProvider });
     }
-    return;
+    return {
+      count: entries.length,
+      patched: () => entries.some((e) => e.hookPatched),
+      missesCalls: (provider) => entries.some((e) => e.appPatched && !appWritesTo(e.pkg, provider)),
+    };
   }
 
+  const patchedByApp = new Set<string>();
+  const missesCalls = (provider: TracerProvider): boolean =>
+    [...patchedByApp].some((pkg) => !appWritesTo(pkg, provider));
   const instrs: Instrumentation[] = [];
 
   for (const [key, [pkg, exportName]] of Object.entries(OPENINFERENCE_PACKAGES)) {
     const moduleRef = instrumentModules[key as keyof typeof OPENINFERENCE_PACKAGES];
     if (!moduleRef) continue;
+    // Whether an earlier call, auto or manual, already built this package's instrumentation.
+    const wiredBefore = _instrumentations.has(key);
     const entry = getInstrumentation(key, pkg, exportName);
     if (!entry) {
       throw new Error(`[traceroot] Failed to load ${pkg}. Install it: npm install ${pkg}`);
     }
     instrs.push(entry.instrumentation);
+    const byTheApp = claimPatch(moduleRef, () => !wiredBefore && packagePatched(pkg));
+    if (byTheApp) patchedByApp.add(pkg);
     // A module this instance already patched is not patched again: the Bedrock instrumentation
     // has no patch-once guard and would wrap the client a second time.
     const id = moduleKey(key, moduleRef);
-    if (!id || !entry.patched.has(id)) {
+    if (!id || !entry.manual.has(id)) {
       entry.instrumentation.manuallyInstrument(moduleRef);
-      if (id) entry.patched.add(id);
+      if (id) entry.manual.add(id);
     }
     _instrumentedProviders.add(key);
   }
 
+  let wired = instrs.length;
   if (instrumentModules.claudeAgentSDK) {
     wireClaudeAgentSDKInstrumentation(instrumentModules.claudeAgentSDK);
+    wired += 1;
   }
   if (instrumentModules.openaiAgents) {
     wireOpenAIAgentsProcessor(instrumentModules.openaiAgents);
+    wired += 1;
   }
   if (instrumentModules.piCodingAgent) {
     wirePiCodingAgentInstrumentation(instrumentModules.piCodingAgent);
+    wired += 1;
   }
   if (instrumentModules.piAgentCore) {
     instrumentPiAgentCore(instrumentModules.piAgentCore);
+    wired += 1;
   }
 
   if (instrs.length > 0) {
-    registerInstrumentations({ instrumentations: instrs });
+    registerInstrumentations({ instrumentations: instrs, tracerProvider });
   }
+  // Each module was patched as it was wired above.
+  return { count: wired, patched: () => wired > 0, missesCalls };
 }

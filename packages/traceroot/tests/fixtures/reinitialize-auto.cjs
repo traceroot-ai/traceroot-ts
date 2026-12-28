@@ -4,12 +4,11 @@
 // and openai and LangChain are required only after it, so the require hook patches them. Then
 // shutdown() and initialize() again. Prints the span names each provider's exporter received.
 const net = require('node:net');
-const { trace } = require('@opentelemetry/api');
+const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-proto');
 net.Socket.prototype.connect = function () {
   throw new Error('Unexpected network access');
 };
 const { TraceRoot } = require('../../src/traceroot.ts');
-const { TraceRootSpanProcessor } = require('../../src/processor.ts');
 
 const options = {
   apiKey: 'test-key',
@@ -19,15 +18,16 @@ const options = {
   gitRef: 'offline',
 };
 const received = { gen1: [], gen2: [] };
+// Each exporter records under the generation current when it first exports.
+let currentGen = 'gen1';
+const exporterGen = new WeakMap();
+OTLPTraceExporter.prototype.export = function (spans, done) {
+  if (!exporterGen.has(this)) exporterGen.set(this, currentGen);
+  received[exporterGen.get(this)].push(...spans.map((s) => s.name));
+  done({ code: 0 });
+};
 function recordExports(gen) {
-  const processor = trace
-    .getTracerProvider()
-    .getDelegate()
-    ._registeredSpanProcessors.find((p) => p instanceof TraceRootSpanProcessor);
-  processor.inner._exporter.export = (spans, done) => {
-    received[gen].push(...spans.map((s) => s.name));
-    done({ code: 0 });
-  };
+  currentGen = gen;
 }
 
 (async () => {

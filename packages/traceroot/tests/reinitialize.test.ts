@@ -4,20 +4,19 @@
 // exporter is swapped for a recorder and every client answers in process, so nothing leaves the
 // process.
 
-import { afterEach, describe, it } from 'node:test';
+import { after, afterEach, before, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { trace } from '@opentelemetry/api';
 import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
+import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import OpenAI from 'openai';
 import Anthropic from '@anthropic-ai/sdk';
 import * as anthropicSDK from '@anthropic-ai/sdk';
 
 import { TraceRoot, _resetForTesting } from '../src/traceroot';
-import { TraceRootSpanProcessor } from '../src/processor';
 import { observe } from '../src/observe';
 import { llmJudge, _setJudgeProviderImport } from '../src/eval/scorers';
 import type { ScorerContext } from '../src/eval/types';
@@ -32,23 +31,33 @@ const OPTIONS = {
 
 const exported: { gen: string; name: string }[] = [];
 
-/** Record what reaches the OTLP exporter of the provider registered now, under `gen`. */
+// Each exporter records under the generation current when it first exports. A shut-down provider
+// drops its spans before they reach its exporter, so after recordExports(gen) only the provider
+// the latest initialize() registered can add spans under `gen`.
+let currentGen = '';
+const exporterGen = new WeakMap<object, string>();
+
+/** Record what the OTLP exporters receive from now on under `gen`. */
 function recordExports(gen: string): void {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const gp = trace.getTracerProvider() as any;
-  const delegate = typeof gp.getDelegate === 'function' ? gp.getDelegate() : gp;
-  const proc = (delegate._registeredSpanProcessors as unknown[]).find(
-    (p) => p instanceof TraceRootSpanProcessor,
-  );
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const exporter = (proc as any).inner._exporter;
-  exporter.export = (spans: ReadableSpan[], done: (r: ExportResult) => void) => {
-    for (const span of spans) exported.push({ gen, name: span.name });
-    done({ code: ExportResultCode.SUCCESS });
-  };
+  currentGen = gen;
 }
 
-/** The span names the exporter recorded under `gen` received, sorted. */
+// Every provider's OTLP exporter records what it receives instead of sending it.
+before(() => {
+  mock.method(
+    OTLPTraceExporter.prototype,
+    'export',
+    function (this: object, spans: ReadableSpan[], done: (r: ExportResult) => void) {
+      if (!exporterGen.has(this)) exporterGen.set(this, currentGen);
+      const gen = exporterGen.get(this) ?? currentGen;
+      for (const span of spans) exported.push({ gen, name: span.name });
+      done({ code: ExportResultCode.SUCCESS });
+    },
+  );
+});
+after(() => mock.restoreAll());
+
+/** The span names recorded under `gen`, sorted. */
 const received = (gen: string): string[] =>
   exported
     .filter((s) => s.gen === gen)
@@ -86,6 +95,7 @@ afterEach(async () => {
   await TraceRoot.shutdown();
   _resetForTesting();
   exported.length = 0;
+  currentGen = '';
 });
 
 describe('LLM calls after shutdown() and a second initialize()', () => {
