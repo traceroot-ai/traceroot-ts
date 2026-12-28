@@ -2,7 +2,9 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Fresh-process fixture for tests/reinitialize.test.ts. initialize() runs with no instrumentModules
 // and openai and LangChain are required only after it, so the require hook patches them. Then
-// shutdown() and initialize() again. Prints the span names each provider's exporter received.
+// shutdown() and initialize() again, then once with instrumentModules: {}, then once more with none.
+// Prints the span names each provider's exporter received, and how many wrappers sit around the
+// patched OpenAI method after the last two.
 const net = require('node:net');
 const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-proto');
 net.Socket.prototype.connect = function () {
@@ -17,7 +19,13 @@ const options = {
   gitRepo: 'offline/mock',
   gitRef: 'offline',
 };
-const received = { gen1: [], gen2: [] };
+const received = { gen1: [], gen2: [], gen3: [], gen4: [] };
+const wrappers = {};
+function depth(fn) {
+  let count = 0;
+  for (; fn.__original; fn = fn.__original) count++;
+  return count;
+}
 // Each exporter records under the generation current when it first exports.
 let currentGen = 'gen1';
 const exporterGen = new WeakMap();
@@ -69,8 +77,20 @@ function recordExports(gen) {
   TraceRoot.initialize(options);
   recordExports('gen2');
   await work(2);
+  await TraceRoot.shutdown();
+
+  TraceRoot.initialize({ ...options, instrumentModules: {} });
+  recordExports('gen3');
+  wrappers.gen3 = depth(OpenAI.Chat.Completions.prototype.create);
+  await work(3);
+  await TraceRoot.shutdown();
+
+  TraceRoot.initialize(options);
+  recordExports('gen4');
+  wrappers.gen4 = depth(OpenAI.Chat.Completions.prototype.create);
+  await work(4);
   await TraceRoot.flush();
-  console.log(JSON.stringify(received));
+  console.log(JSON.stringify({ ...received, wrappers }));
   await TraceRoot.shutdown();
 })().catch((e) => {
   console.error(e);

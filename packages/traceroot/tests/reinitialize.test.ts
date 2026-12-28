@@ -42,8 +42,12 @@ function recordExports(gen: string): void {
   currentGen = gen;
 }
 
-// Every provider's OTLP exporter records what it receives instead of sending it.
+// Every provider's OTLP exporter records what it receives instead of sending it. TRACEROOT_ENABLED
+// is forced on for the file: every initialize() here reads it, explicit or started by observe().
+let savedEnabled: string | undefined;
 before(() => {
+  savedEnabled = process.env['TRACEROOT_ENABLED'];
+  process.env['TRACEROOT_ENABLED'] = 'true';
   mock.method(
     OTLPTraceExporter.prototype,
     'export',
@@ -55,7 +59,11 @@ before(() => {
     },
   );
 });
-after(() => mock.restoreAll());
+after(() => {
+  mock.restoreAll();
+  if (savedEnabled === undefined) delete process.env['TRACEROOT_ENABLED'];
+  else process.env['TRACEROOT_ENABLED'] = savedEnabled;
+});
 
 /** The span names recorded under `gen`, sorted. */
 const received = (gen: string): string[] =>
@@ -90,6 +98,41 @@ const chat = () =>
     model: 'test-model',
     messages: [{ role: 'user', content: 'hi' }],
   });
+
+/** A Bedrock client module whose send() answers in process. A new class on every call, so each
+ *  test starts from one no instrumentation has patched. */
+function bedrockModule() {
+  class BedrockRuntimeClient {
+    async send(_command: unknown) {
+      return {
+        output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
+        usage: { inputTokens: 11, outputTokens: 3, totalTokens: 14 },
+        stopReason: 'end_turn',
+      };
+    }
+  }
+  return { BedrockRuntimeClient };
+}
+
+// The command class the instrumentation checks with instanceof, from its own copy of the SDK.
+const { ConverseCommand } = createRequire(
+  require.resolve('@arizeai/openinference-instrumentation-bedrock'),
+)('@aws-sdk/client-bedrock-runtime');
+const converseWith = (Client: ReturnType<typeof bedrockModule>['BedrockRuntimeClient']) =>
+  new Client().send(
+    new ConverseCommand({
+      modelId: 'anthropic.claude-3-haiku',
+      messages: [{ role: 'user', content: [{ text: 'hi' }] }],
+    }),
+  );
+
+type Wrapped = { __original?: Wrapped };
+/** How many instrumentation wrappers sit around a method. */
+const wrappers = (method: unknown): number => {
+  let count = 0;
+  for (let fn = method as Wrapped; fn.__original; fn = fn.__original) count++;
+  return count;
+};
 
 afterEach(async () => {
   await TraceRoot.shutdown();
@@ -190,7 +233,8 @@ describe('LLM calls after shutdown() and a second initialize()', () => {
 
   it('reach the new exporter when the require hook patched the module', () => {
     // A fresh process: openai and LangChain are first required after an initialize() with no
-    // instrumentModules, so the require hook is what patches them.
+    // instrumentModules, so the require hook is what patches them. A third initialize() with
+    // instrumentModules: {} takes the wrappers off, and a fourth with none puts them back once.
     const env = Object.fromEntries(
       Object.entries(process.env).filter(
         ([key]) => !/^(TRACEROOT_|OTEL_|OPENINFERENCE_)/.test(key),
@@ -205,39 +249,17 @@ describe('LLM calls after shutdown() and a second initialize()', () => {
     const names = JSON.parse(result.stdout.trim().split('\n').at(-1) ?? '{}');
     assert.deepEqual(names.gen1.sort(), ['OpenAI Chat Completions', 'chain-1']);
     assert.deepEqual(names.gen2.sort(), ['OpenAI Chat Completions', 'chain-2']);
+    assert.deepEqual(names.gen3, []);
+    assert.deepEqual(names.gen4.sort(), ['OpenAI Chat Completions', 'chain-4']);
+    assert.deepEqual(names.wrappers, { gen3: 0, gen4: 1 });
   });
 
   it('do not wrap a module passed again a second time', async () => {
     // The Bedrock instrumentation has no patch-once guard, and a handler that calls initialize()
     // on every invocation passes a new `{ BedrockRuntimeClient }` object each time. Patching it
     // again would add a second wrapper around send(), and each call would export two LLM spans.
-    class BedrockRuntimeClient {
-      async send(_command: unknown) {
-        return {
-          output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
-          usage: { inputTokens: 11, outputTokens: 3, totalTokens: 14 },
-          stopReason: 'end_turn',
-        };
-      }
-    }
-    // The command class the instrumentation checks with instanceof, from its own copy of the SDK.
-    const { ConverseCommand } = createRequire(
-      require.resolve('@arizeai/openinference-instrumentation-bedrock'),
-    )('@aws-sdk/client-bedrock-runtime');
-    const converse = () =>
-      new BedrockRuntimeClient().send(
-        new ConverseCommand({
-          modelId: 'anthropic.claude-3-haiku',
-          messages: [{ role: 'user', content: [{ text: 'hi' }] }],
-        }),
-      );
-    type Wrapped = { __original?: Wrapped };
-    const wrappers = (): number => {
-      let count = 0;
-      let fn = BedrockRuntimeClient.prototype.send as Wrapped;
-      for (; fn.__original; fn = fn.__original) count++;
-      return count;
-    };
+    const { BedrockRuntimeClient } = bedrockModule();
+    const converse = () => converseWith(BedrockRuntimeClient);
     const initialize = () =>
       TraceRoot.initialize({
         ...OPTIONS,
@@ -253,9 +275,57 @@ describe('LLM calls after shutdown() and a second initialize()', () => {
     await observe({ name: 'handler-2' }, converse);
     await TraceRoot.flush();
 
-    assert.equal(wrappers(), 1);
+    assert.equal(wrappers(BedrockRuntimeClient.prototype.send), 1);
     assert.deepEqual(received('gen1'), ['bedrock.converse', 'handler-1']);
     assert.deepEqual(received('gen2'), ['bedrock.converse', 'handler-2']);
+  });
+
+  it('come unwrapped when the next initialize() omits the integration', async () => {
+    // A process-lifetime instrumentation must not keep its wrappers on a module a later
+    // initialize() leaves out: they would keep starting spans on the provider it last wrote to.
+    // When a later initialize() passes the module again, it is wrapped once, Bedrock included.
+    const { BedrockRuntimeClient } = bedrockModule();
+    const work = async () => {
+      await chat();
+      await converseWith(BedrockRuntimeClient);
+    };
+    const depths = () => [
+      wrappers(OpenAI.Chat.Completions.prototype.create),
+      wrappers(BedrockRuntimeClient.prototype.send),
+    ];
+    const both = () =>
+      TraceRoot.initialize({
+        ...OPTIONS,
+        instrumentModules: { openAI: OpenAI, bedrock: { BedrockRuntimeClient } },
+      });
+    both();
+    recordExports('gen1');
+    await observe({ name: 'handler-1' }, work);
+    await TraceRoot.shutdown();
+
+    TraceRoot.initialize({ ...OPTIONS, instrumentModules: {} });
+    recordExports('gen2');
+    assert.deepEqual(depths(), [0, 0]);
+    await observe({ name: 'handler-2' }, work);
+    await TraceRoot.shutdown();
+
+    both();
+    recordExports('gen3');
+    await observe({ name: 'handler-3' }, work);
+    await TraceRoot.flush();
+
+    assert.deepEqual(depths(), [1, 1]);
+    assert.deepEqual(received('gen1'), [
+      'OpenAI Chat Completions',
+      'bedrock.converse',
+      'handler-1',
+    ]);
+    assert.deepEqual(received('gen2'), ['handler-2']);
+    assert.deepEqual(received('gen3'), [
+      'OpenAI Chat Completions',
+      'bedrock.converse',
+      'handler-3',
+    ]);
   });
 
   describe('llmJudge', () => {

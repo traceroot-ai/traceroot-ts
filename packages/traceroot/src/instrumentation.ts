@@ -11,6 +11,7 @@ import { withAnthropicFallback } from './anthropic';
 
 type InstrumentationWithManualPatch = Instrumentation & {
   manuallyInstrument(moduleRef: unknown): void;
+  unpatch?(moduleRef: unknown): void;
 };
 
 type InstrumentationCtor = new () => InstrumentationWithManualPatch;
@@ -42,9 +43,12 @@ export interface WiredIntegrations {
   missesCalls(provider: TracerProvider): boolean;
 }
 
+type PatchFn = (this: unknown, exports: unknown, version?: string) => unknown;
+
 interface PatchableDefinition {
-  patch?: (this: unknown, exports: unknown, version?: string) => unknown;
-  files?: Array<{ patch: (this: unknown, exports: unknown, version?: string) => unknown }>;
+  patch?: PatchFn;
+  unpatch?: PatchFn;
+  files?: Array<{ patch: PatchFn; unpatch?: PatchFn }>;
 }
 
 // The modules TraceRoot patched, each with whether the app had patched it first. The answer is
@@ -114,7 +118,8 @@ function packagePatched(pkg: string): boolean {
 }
 
 /** Subclass an instrumentation so `onPatch` runs with the module whenever one of its module hooks
- *  patches one. Same seam as the Anthropic fallback: the definitions returned by init(). */
+ *  patches one, and so disable() leaves alone a module the app had patched first, whose wrappers
+ *  are the app's. Same seam as the Anthropic fallback: the definitions returned by init(). */
 function withPatchSignal(
   Base: InstrumentationCtor,
   onPatch: (module: unknown) => void,
@@ -128,20 +133,22 @@ function withPatchSignal(
       const list = (Array.isArray(definitions) ? definitions : [definitions]) as Array<
         PatchableDefinition | undefined
       >;
+      const signal = (patch: PatchFn): PatchFn =>
+        function (exports, version) {
+          onPatch(exports);
+          return patch.call(this, exports, version);
+        };
+      const guard = (unpatch: PatchFn): PatchFn =>
+        function (exports, version) {
+          if (isObject(exports) && _patchedHere.get(exports) === true) return exports;
+          return unpatch.call(this, exports, version);
+        };
       for (const definition of list) {
-        const patch = definition?.patch;
-        if (definition && patch) {
-          definition.patch = function (exports, version) {
-            onPatch(exports);
-            return patch.call(this, exports, version);
-          };
-        }
+        if (definition?.patch) definition.patch = signal(definition.patch);
+        if (definition?.unpatch) definition.unpatch = guard(definition.unpatch);
         for (const file of definition?.files ?? []) {
-          const filePatch = file.patch;
-          file.patch = function (exports, version) {
-            onPatch(exports);
-            return filePatch.call(this, exports, version);
-          };
+          file.patch = signal(file.patch);
+          if (file.unpatch) file.unpatch = guard(file.unpatch);
         }
       }
       return definitions;
@@ -203,9 +210,12 @@ function loadInstrumentation(pkg: string, exportName: string): InstrumentationCt
 interface KeptInstrumentation {
   instrumentation: InstrumentationWithManualPatch;
   pkg: string;
-  /** The modules it patched through manuallyInstrument(), keyed by moduleKey(). */
-  manual: WeakSet<object>;
-  /** Whether one of its require hooks has patched a module. */
+  /** Whether the instrumentation is enabled. Built enabled; disabled while an initialize() omits it. */
+  enabled: boolean;
+  /** The modules it patched through manuallyInstrument(), keyed by moduleKey(), each with whether
+   *  the app had patched it first. Cleared when it is disabled, which unpatches them. */
+  manual: Map<object, { moduleRef: unknown; byTheApp: boolean }>;
+  /** Whether one of its require hooks has patched a module since it was last enabled. */
   hookPatched: boolean;
   /** Whether a module one of its require hooks patched had been patched by the app first. */
   appPatched: boolean;
@@ -235,7 +245,7 @@ function moduleKey(key: string, moduleRef: unknown): object | undefined {
 // kept instance points it at the current provider instead.
 const _instrumentations = new Map<string, KeptInstrumentation>();
 
-/** The instrumentation for a provider key, built on first use and reused after that. */
+/** The instrumentation for a provider key, built on first use and reused after that. Enabled. */
 function getInstrumentation(
   key: string,
   pkg: string,
@@ -248,7 +258,8 @@ function getInstrumentation(
     const kept: KeptInstrumentation = {
       instrumentation: undefined as unknown as InstrumentationWithManualPatch,
       pkg,
-      manual: new WeakSet(),
+      enabled: true,
+      manual: new Map(),
       hookPatched: false,
       appPatched: false,
     };
@@ -259,7 +270,33 @@ function getInstrumentation(
     entry = kept;
     _instrumentations.set(key, entry);
   }
+  if (!entry.enabled) {
+    // registerInstrumentations() enables only an instrumentation whose config says disabled, and
+    // disable() leaves the config as it was, so enable it here. enable() patches again what its
+    // require hooks had patched; disable() unpatched those, so each is wrapped once.
+    entry.enabled = true;
+    entry.instrumentation.enable();
+  }
   return entry;
+}
+
+/**
+ * Disables an instrumentation the current initialize() does not wire, so the wrappers it installed
+ * come off instead of starting spans on the provider it last wrote to. A module the app had
+ * patched first keeps its patch: those wrappers are the app's.
+ */
+function disableInstrumentation(entry: KeptInstrumentation): void {
+  if (!entry.enabled) return;
+  // disable() unpatches what the require hooks patched, but only the OpenAI, Anthropic and
+  // TypeSafe instrumentations also unpatch modules passed to manuallyInstrument(). unpatch() drops
+  // a module from what those track, so disable() does not unpatch it a second time.
+  for (const { moduleRef, byTheApp } of entry.manual.values()) {
+    if (!byTheApp) entry.instrumentation.unpatch?.(moduleRef);
+  }
+  entry.manual.clear();
+  entry.instrumentation.disable();
+  entry.enabled = false;
+  entry.hookPatched = false;
 }
 
 /**
@@ -271,7 +308,8 @@ function getInstrumentation(
  *
  * Called by every TraceRoot.initialize(), including one after shutdown(). The OpenInference
  * instrumentations write to `tracerProvider`, or to the global provider without one. Each is built
- * once and registered again on later calls, so it writes to the current provider.
+ * once and registered again on later calls, so it writes to the current provider; one a later call
+ * omits is disabled, and enabled again by a call that wires it.
  *
  * All OpenInference instrumentations are lazy-loaded via require() so that
  * missing peer dependencies don't crash initialization.
@@ -284,6 +322,12 @@ export function wireInstrumentations(
 ): WiredIntegrations {
   // Rebuilt on every call, so it names only what this initialize() wired.
   _instrumentedProviders.clear();
+  const wiredKeys = new Set<string>();
+  const disableOmitted = (): void => {
+    for (const [key, entry] of _instrumentations) {
+      if (!wiredKeys.has(key)) disableInstrumentation(entry);
+    }
+  };
 
   if (instrumentModules === undefined) {
     // Auto-instrumentation via require-in-the-middle (CJS only).
@@ -295,15 +339,17 @@ export function wireInstrumentations(
       if (entry) {
         instrs.push(entry.instrumentation);
         entries.push(entry);
+        wiredKeys.add(key);
         _instrumentedProviders.add(key);
       }
     }
+    disableOmitted();
     if (instrs.length > 0) {
       registerInstrumentations({ instrumentations: instrs, tracerProvider });
     }
     return {
       count: entries.length,
-      patched: () => entries.some((e) => e.hookPatched),
+      patched: () => entries.some((e) => e.hookPatched || e.manual.size > 0),
       missesCalls: (provider) => entries.some((e) => e.appPatched && !appWritesTo(e.pkg, provider)),
     };
   }
@@ -330,10 +376,12 @@ export function wireInstrumentations(
     const id = moduleKey(key, moduleRef);
     if (!id || !entry.manual.has(id)) {
       entry.instrumentation.manuallyInstrument(moduleRef);
-      if (id) entry.manual.add(id);
+      if (id) entry.manual.set(id, { moduleRef, byTheApp });
     }
+    wiredKeys.add(key);
     _instrumentedProviders.add(key);
   }
+  disableOmitted();
 
   let wired = instrs.length;
   if (instrumentModules.claudeAgentSDK) {
