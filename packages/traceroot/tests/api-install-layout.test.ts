@@ -27,5 +27,7 @@ it('checks the installed API versions in a pnpm virtual store and its project', 
   warnAboutNewerApi(sdk);
   warnAboutNewerApi(sdk);
   assert.equal(warn.mock.callCount(), 1);
-  assert.match(String(warn.mock.calls[0].arguments[0]), /1\.10\.0.*1\.9\.1/);
+  const message = String(warn.mock.calls[0].arguments[0]);
+  assert.match(message, /1\.10\.0.*1\.9\.1/);
+  assert.match(message, /may be missing/);
 });
