@@ -512,6 +512,24 @@ export function openLlmSpan(
   return span;
 }
 
+/**
+ * Why a run failed, or undefined when it did not. pi does not reject prompt()
+ * when a model call fails or is aborted: it ends the run with an assistant
+ * message whose stopReason says so, and the promise resolves.
+ */
+export function runFailure(finalMessages: readonly AgentMessage[]): string | undefined {
+  for (let i = finalMessages.length - 1; i >= 0; i -= 1) {
+    const message = finalMessages[i];
+    if (message.role === 'assistant') return messageFailure(message);
+  }
+  return undefined;
+}
+
+function messageFailure(message: AssistantMessage): string | undefined {
+  if (message.stopReason !== 'error' && message.stopReason !== 'aborted') return undefined;
+  return message.errorMessage || message.stopReason;
+}
+
 export function closeLlmSpan(
   span: Span,
   message: AssistantMessage,
@@ -536,11 +554,9 @@ export function closeLlmSpan(
   captureContentOnto(span, OI_OUTPUT_VALUE, captureContent, 'llm_output', { message }, () =>
     assistantOutputValue(message),
   );
-  if (message.stopReason === 'error' || message.stopReason === 'aborted') {
-    span.setStatus({
-      code: SpanStatusCode.ERROR,
-      message: message.errorMessage || message.stopReason,
-    });
+  const failure = messageFailure(message);
+  if (failure !== undefined) {
+    span.setStatus({ code: SpanStatusCode.ERROR, message: failure });
   }
   endSpanSafe(span);
 }
@@ -677,6 +693,8 @@ interface SessionSpanState {
   llmCtx: Context | undefined;
   toolSpans: Map<string, Span>;
   retryCount: number;
+  /** Why the latest attempt under this root failed; a retry that succeeds clears it. */
+  failure: string | undefined;
 }
 
 // Force-closes spans left open by an abandoned run, root only when requested.
@@ -815,6 +833,7 @@ export function instrumentPiCodingAgent(sdk: unknown, config?: PiInstrumentation
       state.rootSpan = rootSpan;
       state.rootCtx = trace.setSpan(parentCtx, rootSpan);
       state.retryCount = 0;
+      state.failure = undefined;
 
       // Guarded by identity so a mid-run dispose() or a later sweep, which may have already force-closed it, never double-ends. Derives the status message from the error, if any.
       const finalize = (code: SpanStatusCode, error?: unknown): void => {
@@ -824,7 +843,11 @@ export function instrumentPiCodingAgent(sdk: unknown, config?: PiInstrumentation
         // A rejection can leave the in-flight attempt's spans unclosed.
         sweepDanglingSpans(state);
         const message =
-          error === undefined ? undefined : error instanceof Error ? error.message : String(error);
+          error === undefined
+            ? state.failure
+            : error instanceof Error
+              ? error.message
+              : String(error);
         finalizeRootSpan(rootSpan, state.retryCount, { code, message }, error);
       };
 
@@ -838,7 +861,7 @@ export function instrumentPiCodingAgent(sdk: unknown, config?: PiInstrumentation
       }
       // Separate .then() chain, not a return of result.then(...): that would swallow the rejection since onReject here doesn't rethrow.
       result.then(
-        () => finalize(SpanStatusCode.OK),
+        () => finalize(state.failure === undefined ? SpanStatusCode.OK : SpanStatusCode.ERROR),
         (err: unknown) => finalize(SpanStatusCode.ERROR, err),
       );
       return result;
@@ -917,6 +940,7 @@ function attachSpanListener(
     llmCtx: undefined,
     toolSpans: new Map(),
     retryCount: 0,
+    failure: undefined,
   };
   sessionSpanState.set(session, state);
 
@@ -1001,6 +1025,7 @@ function handleEvent(
       if (state.rootSpan) {
         stampRootOutput(state.rootSpan, event.messages, config.captureContent);
       }
+      state.failure = runFailure(event.messages);
       if (event.willRetry) {
         state.retryCount += 1;
       }
