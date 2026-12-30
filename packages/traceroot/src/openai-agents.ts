@@ -77,6 +77,27 @@ export function getSpanName(data: SpanData): string {
   }
 }
 
+// @openai/agents' chat completions model sets a generation span's `usage` only when the call fails
+// or its stream is cut short. Otherwise the span's output holds the raw chat completion, whose
+// usage is the call's. A stream with no usage chunk gets zeros there, not the call's usage, so those
+// are left out and ingest estimates the counts from the text.
+function chatCompletionUsage(
+  output: unknown,
+): { input_tokens?: number; output_tokens?: number } | undefined {
+  const usage = (Array.isArray(output) ? output[0] : undefined)?.usage as
+    | { prompt_tokens?: unknown; completion_tokens?: unknown }
+    | undefined;
+  const prompt = tokenCount(usage?.prompt_tokens);
+  const completion = tokenCount(usage?.completion_tokens);
+  if (prompt === undefined || (prompt === 0 && !completion)) return undefined;
+  return { input_tokens: prompt, output_tokens: completion };
+}
+
+// A token count is a finite, non-negative number; anything else is left out rather than priced.
+function tokenCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 export function getSpanAttributes(data: SpanData): Record<string, string | number | boolean> {
   const attrs: Record<string, string | number | boolean> = {
     [OI_SPAN_KIND]: SPAN_KIND[data.type],
@@ -91,15 +112,17 @@ export function getSpanAttributes(data: SpanData): Record<string, string | numbe
       if (data.input != null) attrs[OI_INPUT_VALUE] = data.input;
       if (data.output != null) attrs[OI_OUTPUT_VALUE] = data.output;
       break;
-    case 'generation':
+    case 'generation': {
       if (data.model) attrs[OI_LLM_MODEL_NAME] = data.model;
       if (data.input != null) attrs[OI_INPUT_VALUE] = JSON.stringify(data.input);
       if (data.output != null) attrs[OI_OUTPUT_VALUE] = JSON.stringify(data.output);
-      if (data.usage?.input_tokens != null)
-        attrs[OI_LLM_TOKEN_COUNT_PROMPT] = data.usage.input_tokens;
-      if (data.usage?.output_tokens != null)
-        attrs[OI_LLM_TOKEN_COUNT_COMPLETION] = data.usage.output_tokens;
+      const usage = data.usage ?? chatCompletionUsage(data.output);
+      const input = tokenCount(usage?.input_tokens);
+      const output = tokenCount(usage?.output_tokens);
+      if (input !== undefined) attrs[OI_LLM_TOKEN_COUNT_PROMPT] = input;
+      if (output !== undefined) attrs[OI_LLM_TOKEN_COUNT_COMPLETION] = output;
       break;
+    }
     case 'response': {
       const r = data._response as Record<string, unknown> | undefined;
       if (r?.model) attrs[OI_LLM_MODEL_NAME] = r.model as string;
