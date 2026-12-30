@@ -147,7 +147,7 @@ function itemFromJSON(d: Record<string, any>): EvalItemResult {
 
 /** Explicit record of the run's platform persistence. Never silent. */
 export interface UploadState {
-  status: 'uploaded';
+  status: 'local_only' | 'uploaded';
   dashboardUrl: string | null;
   /** Per-case result POSTs that failed and were dropped (reporting is best-effort, so the run
    *  still completes). Counted so a run that reports "uploaded" with silently-missing results is

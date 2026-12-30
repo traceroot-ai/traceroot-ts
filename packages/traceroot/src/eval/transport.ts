@@ -98,7 +98,7 @@ export class FakeTransport implements EvalTransport {
     this.calls.push(['finish_run', status ?? null]);
     this.lastFinishStatus = status ?? null;
     this.lastEmittedMetrics = emittedMetrics ?? null;
-    return { status: 'uploaded', dashboardUrl: null };
+    return { status: 'local_only', dashboardUrl: null };
   }
   async publishDataset(datasetName: string, itemCount: number): Promise<PublishResult> {
     this.calls.push(['publish_dataset', datasetName]);
