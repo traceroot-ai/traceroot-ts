@@ -3,7 +3,7 @@
 // save) uses the SAME snake_case shape as Python so runs are cross-loadable and the runner
 // run.json is readable; in-memory fields are idiomatic camelCase.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 
 import type { Score } from './types';
 import type { ScorerSpec } from './platform';
@@ -447,7 +447,17 @@ export class EvalRunResult {
   }
 
   save(path: string): void {
-    writeFileSync(path, JSON.stringify(this.toJSON()));
+    // Payload-bearing artifact (case inputs/outputs, scores): match the runner
+    // artifact path in runner.ts (atomicWrite), which writes with mode 0600.
+    // The mode only applies when the file is created, so chmod afterwards too:
+    // overwriting a pre-existing world-readable file must tighten it as well.
+    // Best-effort, mirroring atomicWrite (a no-op on platforms without POSIX modes).
+    writeFileSync(path, JSON.stringify(this.toJSON()), { mode: 0o600 });
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      /* best-effort */
+    }
   }
 
   static load(path: string): EvalRunResult {

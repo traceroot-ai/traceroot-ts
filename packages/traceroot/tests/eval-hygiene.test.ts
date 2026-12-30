@@ -2,11 +2,19 @@
 // credentials never land in a written artifact.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, existsSync, rmSync, statSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  existsSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir, platform } from 'node:os';
 import { join } from 'node:path';
 
-import { writeArtifacts, makeRunResult } from '../src/eval';
+import { writeArtifacts, makeRunResult, Dataset } from '../src/eval';
 import type { EvalItemResult, EvalRunResult } from '../src/eval';
 
 const SENTINEL_KEY = 'tr-SECRET-should-never-persist-abc123';
@@ -71,6 +79,34 @@ describe('artifact hygiene', () => {
     const cases = readFileSync(casesPath, 'utf8');
     assert.equal(runDoc.includes(SENTINEL_KEY), false, 'run.json must not contain the api key');
     assert.equal(cases.includes(SENTINEL_KEY), false, 'cases.jsonl must not contain the api key');
+  });
+
+  it('EvalRunResult.save writes an owner-only file (POSIX)', () => {
+    if (platform() === 'win32') return; // no POSIX modes
+    const path = join(tmp(), 'result.json');
+    run([item('c0', 1, 1)]).save(path);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+  });
+
+  it('EvalRunResult.save tightens a pre-existing world-readable file (POSIX)', () => {
+    if (platform() === 'win32') return; // no POSIX modes
+    const path = join(tmp(), 'result.json');
+    writeFileSync(path, '{}');
+    chmodSync(path, 0o644);
+    run([item('c0', 1, 1)]).save(path);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+  });
+
+  it('Dataset.save writes owner-only files, .json and .jsonl (POSIX)', () => {
+    if (platform() === 'win32') return; // no POSIX modes
+    const dir = tmp();
+    const ds = new Dataset('perms');
+    ds.add({ m: 'first' });
+    for (const name of ['ds.json', 'ds.jsonl']) {
+      const path = join(dir, name);
+      ds.save(path);
+      assert.equal(statSync(path).mode & 0o777, 0o600, name);
+    }
   });
 
   it('writes a .gitignore that ignores everything in the artifact dir', () => {
