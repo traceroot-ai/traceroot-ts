@@ -1311,7 +1311,7 @@ describe('Claude Agent SDK instrumentation', () => {
         assert.deepEqual(unattributed(spans), [missingHaiku]);
         const query = spans.find((s) => s.name === 'ClaudeAgent.query')!;
         const extra = spans.find((s) => s.name === NAME)!;
-        assert.equal(extra.parentSpanId, query.spanContext().spanId);
+        assert.equal(extra.parentSpanContext?.spanId, query.spanContext().spanId);
         assert.equal(extra.attributes['openinference.span.kind'], 'LLM');
         assert.equal(extra.attributes['input.value'], undefined);
         assert.match(String(extra.attributes['output.value']), /^Usage the Agent SDK reported/);
@@ -1354,6 +1354,8 @@ describe('Claude Agent SDK instrumentation', () => {
 
       for (const [asked, answered] of [
         ['claude-haiku-4-5[1m]', 'claude-haiku-4-5'],
+        ['claude-haiku-4-5', 'claude-haiku-4-5[1m]'],
+        ['claude-haiku-4-5[1m]', 'claude-haiku-4-5-20251001[1m]'],
         ['claude-haiku-4-5', 'claude-haiku-4-5-20251001'],
         ['claude-haiku-4-5@20251001', 'claude-haiku-4-5-20251001'],
         ['us.anthropic.claude-haiku-4-5-20251001-v1:0', 'claude-haiku-4-5-20251001'],
@@ -1369,6 +1371,32 @@ describe('Claude Agent SDK instrumentation', () => {
           assert.deepEqual(unattributed(spans), [[NAME, answered, 2202, 2000, 200, 20]]);
         });
       }
+
+      it('matches a [1m] model from the options when the messages name none', async () => {
+        const answer = call('msg_1', [1, 1000, 100]);
+        const { model: _model, ...message } = answer.message;
+        const spans = await replay(
+          [{ ...answer, message }, resultWith([1, 1000, 100, 10], { [HAIKU]: [3, 3000, 300, 30] })],
+          { model: `${HAIKU}[1m]` },
+        );
+
+        assert.deepEqual(unattributed(spans), [[NAME, `${HAIKU}[1m]`, 2202, 2000, 200, 20]]);
+      });
+
+      it('uses the counts as they arrived when the app changes the result', async () => {
+        const last = structuredClone(finished);
+        const sdk = {
+          async *query(_params: QueryParams) {
+            yield* [...withSubagent, last];
+          },
+        };
+        wireClaudeAgentSDKInstrumentation(sdk);
+        for await (const message of sdk.query({ prompt: 'hi', options: { model: OPUS } })) {
+          if (message === last) delete last.modelUsage[HAIKU];
+        }
+
+        assert.deepEqual(unattributed(exporter.getFinishedSpans()), [missingHaiku]);
+      });
 
       it("keeps a gateway's own model names apart", async () => {
         const spans = await replay([
@@ -1577,7 +1605,7 @@ describe('Claude Agent SDK instrumentation', () => {
       });
 
       it('counts a call once when a span processor throws on it', async () => {
-        provider.addSpanProcessor({
+        await useProcessor({
           onStart: () => {},
           onEnd: (span) => {
             if (String(span.attributes['output.value']).includes('msg_main_2'))
