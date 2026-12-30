@@ -1,6 +1,6 @@
 {
   "name": "@traceroot-ai/traceroot",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "traceroot TypeScript SDK for AI observability",
   "keywords": [
     "traceroot",
