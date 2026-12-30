@@ -506,6 +506,51 @@ describe('OTel span metadata correctness', () => {
     assert.equal(capture.spans[0].kind, SpanKind.CLIENT);
   });
 
+  it('only MODEL_GENERATION is an LLM span, and it carries the usage', async () => {
+    // Mastra's model tree: generation → step → inference → chunk. The generation sums its
+    // steps' usage; a step or chunk marked LLM would be an LLM span with no tokens or cost.
+    const { exporter, capture } = makeRig();
+    const traceId = uid();
+    const usage = { inputTokens: 10, outputTokens: 5 };
+    const gen = makeSpan({ traceId, name: 'gen', type: SpanType.MODEL_GENERATION });
+    const step = makeSpan({
+      traceId,
+      parentSpanId: gen.id,
+      name: 'step',
+      type: SpanType.MODEL_STEP,
+    });
+    const inference = makeSpan({
+      traceId,
+      parentSpanId: step.id,
+      name: 'inference',
+      type: SpanType.MODEL_INFERENCE,
+    });
+    const chunk = makeSpan({
+      traceId,
+      parentSpanId: inference.id,
+      name: 'chunk',
+      type: SpanType.MODEL_CHUNK,
+    });
+    for (const s of [gen, step, inference]) {
+      (s as { attributes: unknown }).attributes = { model: 'gpt-4o-mini', usage };
+    }
+    for (const s of [gen, step, inference, chunk]) await start(exporter, s);
+    for (const s of [chunk, inference, step, gen]) await end(exporter, s);
+
+    assert.deepEqual(
+      Object.fromEntries(
+        capture.spans.map((s) => [s.name, s.attributes['openinference.span.kind']]),
+      ),
+      { chunk: 'CHAIN', inference: 'CHAIN', step: 'CHAIN', gen: 'LLM' },
+    );
+    const generation = capture.spans.find((s) => s.name === 'gen');
+    assert.equal(generation?.attributes['gen_ai.usage.input_tokens'], 10);
+    // Only the generation is priced: the other model spans carry no usage, so nothing is counted twice.
+    for (const s of capture.spans.filter((s) => s.name !== 'gen')) {
+      assert.equal(s.attributes['gen_ai.usage.input_tokens'], undefined, s.name);
+    }
+  });
+
   it('span kind is CLIENT for MCP_TOOL_CALL', async () => {
     const { exporter, capture } = makeRig();
     const span = makeSpan({ name: 'mcp-call', type: SpanType.MCP_TOOL_CALL });
