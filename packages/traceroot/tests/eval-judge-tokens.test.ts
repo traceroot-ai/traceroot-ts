@@ -26,8 +26,7 @@ let provider: NodeTracerProvider;
 
 beforeEach(() => {
   exporter = new InMemorySpanExporter();
-  provider = new NodeTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+  provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
   provider.register();
   // Initialize up front so the judge's own lazy init is a no-op, then declare that NO provider
   // integration is active: these tests are about the path where the judge opens its own LLM span.

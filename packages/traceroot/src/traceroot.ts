@@ -12,7 +12,10 @@ import {
 import { isTracingSuppressed, suppressTracing } from '@opentelemetry/core';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { AlwaysOnSampler, NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
-import { createVercelSpanProcessor } from './vercel-span-processors';
+import {
+  OpenInferenceBatchSpanProcessor,
+  OpenInferenceSimpleSpanProcessor,
+} from './vendor/openinference-vercel';
 import { InitializeOptions, Redact } from './types';
 import {
   RedactingSpanExporter,
@@ -33,6 +36,7 @@ import {
   _resetGitContextCache,
 } from './git_context';
 import { ContextIdGenerator, _resetTraceIdState, _setInternalMode } from './trace-id';
+import { createExportAgent, NetworkRetryExporter } from './network-retry';
 import { warnAboutNewerApi } from './api-version-check';
 import { assertValidProjectId, _resetProjectIdState } from './project-id';
 import { collector as usageCollector } from './eval/usage';
@@ -46,6 +50,8 @@ let _tracingActive = false;
 let _provider: NodeTracerProvider | undefined;
 // Flushed after the provider: the batch processor's flush does not wait for an export in flight.
 let _redactingExporter: RedactingSpanExporter | undefined;
+let _retryExporter: NetworkRetryExporter | undefined;
+let _disableBatch = false;
 // Resolved on initialize() so the offline-eval module can reach the same credentials
 // (parity with the Python client that eval's _resolve_credentials reads).
 let _apiKey: string | undefined;
@@ -99,8 +105,8 @@ function prepareUsageCapture(options: InitializeOptions): void {
   const provider = new NodeTracerProvider({
     sampler: new AlwaysOnSampler(),
     spanLimits: { attributeCountLimit: Infinity },
+    spanProcessors: [usageCollector],
   });
-  provider.addSpanProcessor(usageCollector);
   _captureProvider = provider;
   if (globalTracerDelegate() !== NO_PROVIDER || contextManagerRegistered()) return;
   setIntegrationProvider(provider);
@@ -309,17 +315,20 @@ export class TraceRoot {
     };
     const target = resolveExportTarget(baseUrl, apiKey, sdkHeaders, options.internalExport);
 
+    _disableBatch = options.disableBatch ?? false;
     const otlpExporter = new OTLPTraceExporter({
+      httpAgentOptions: createExportAgent,
       url: target.url,
       headers: target.headers,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       compression: 'gzip' as any,
     });
+    const retryExporter = new NetworkRetryExporter(otlpExporter);
     const redactingExporter =
       options.redact !== undefined
-        ? new RedactingSpanExporter(otlpExporter, options.redact)
+        ? new RedactingSpanExporter(retryExporter, options.redact)
         : undefined;
-    const exporter = redactingExporter ?? otlpExporter;
+    const exporter = redactingExporter ?? retryExporter;
 
     const environment = options.environment ?? process.env['TRACEROOT_ENVIRONMENT'];
 
@@ -385,34 +394,37 @@ export class TraceRoot {
     // These processors enrich spans emitted by Vercel AI SDK's experimental_telemetry
     // with OpenInference semantic conventions (model name, token counts, IO, etc.)
     // before they reach the OTLP exporter. All other SDK spans pass through unchanged.
-    const innerProcessor = createVercelSpanProcessor(
-      exporter,
-      options.disableBatch
-        ? undefined
-        : {
+    const innerProcessor = options.disableBatch
+      ? new OpenInferenceSimpleSpanProcessor({ exporter })
+      : new OpenInferenceBatchSpanProcessor({
+          exporter,
+          config: {
             scheduledDelayMillis: flushIntervalSec * 1000,
             maxExportBatchSize: flushAt,
             exportTimeoutMillis: timeoutSec * 1000,
           },
-    );
+        });
 
-    _provider = new NodeTracerProvider(
-      target.internal ? { idGenerator: new ContextIdGenerator() } : {},
-    );
+    _provider = new NodeTracerProvider({
+      ...(target.internal ? { idGenerator: new ContextIdGenerator() } : {}),
+      spanProcessors: [
+        new TraceRootSpanProcessor(innerProcessor, {
+          environment,
+          gitRepo,
+          gitRef,
+          globalAttributes: options.globalAttributes,
+          dropSpansWithoutProjectId: shouldDropUnattributed(
+            target.internal,
+            options.internalExport,
+          ),
+          exportSpan: options.exportSpan,
+        }),
+        // Capture usage after the Vercel processor adds OpenInference attributes.
+        usageCollector,
+      ],
+    });
     _redactingExporter = redactingExporter;
-    _provider.addSpanProcessor(
-      new TraceRootSpanProcessor(innerProcessor, {
-        environment,
-        gitRepo,
-        gitRef,
-        globalAttributes: options.globalAttributes,
-        dropSpansWithoutProjectId: shouldDropUnattributed(target.internal, options.internalExport),
-        exportSpan: options.exportSpan,
-      }),
-    );
-    // After the exporting processor, so a Vercel AI SDK span already carries its OpenInference
-    // attributes. Reads spans only: what is exported is unchanged.
-    _provider.addSpanProcessor(usageCollector);
+    _retryExporter = retryExporter;
     _provider.register();
 
     // register() calls trace.setGlobalTracerProvider() internally, which is a no-op
@@ -446,6 +458,7 @@ export class TraceRoot {
       void _provider.shutdown().catch(() => {});
       _provider = undefined;
       _redactingExporter = undefined;
+      _retryExporter = undefined;
       _tracingActive = false;
       _exportIntegrations = undefined;
       throw err;
@@ -482,11 +495,17 @@ export class TraceRoot {
    * the OTel global error handler instead, and flush() resolves.
    */
   static async flush(): Promise<void> {
-    try {
-      await _provider?.forceFlush();
-    } finally {
-      await _redactingExporter?.forceFlush();
-    }
+    const flush = async (): Promise<void> => {
+      try {
+        await _provider?.forceFlush();
+      } catch (err) {
+        // The simple processor has already sent the failure to the global error handler.
+        if (!_disableBatch) throw err;
+      } finally {
+        await _redactingExporter?.forceFlush();
+      }
+    };
+    await (_retryExporter ? _retryExporter.withoutRetries(flush) : flush());
   }
 
   static async shutdown(): Promise<void> {
@@ -502,7 +521,8 @@ export class TraceRoot {
     );
     try {
       try {
-        await _provider?.shutdown();
+        const shutdown = async (): Promise<void> => _provider?.shutdown();
+        await (_retryExporter ? _retryExporter.withoutRetries(shutdown) : shutdown());
       } finally {
         await _captureProvider?.shutdown();
       }
@@ -513,6 +533,7 @@ export class TraceRoot {
       _tracingActive = false;
       _provider = undefined;
       _redactingExporter = undefined;
+      _retryExporter = undefined;
       _exportTarget = undefined;
       _exportIntegrations = undefined;
       _captureProvider = undefined;
@@ -593,6 +614,7 @@ export function _resetForTesting(): void {
   _tracingActive = false;
   _provider = undefined;
   _redactingExporter = undefined;
+  _retryExporter = undefined;
   _exportTarget = undefined;
   _exportIntegrations = undefined;
   _usageCaptureArmed = false;

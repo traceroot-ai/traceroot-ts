@@ -179,8 +179,7 @@ describe('OpenAIAgentsProcessor', () => {
 
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
     processor = new OpenAIAgentsProcessor();
   });
@@ -195,11 +194,13 @@ describe('OpenAIAgentsProcessor', () => {
 
   it('writes to the integration provider set when a span starts, not when it was made', async () => {
     const first = new InMemorySpanExporter();
-    const firstProvider = new NodeTracerProvider();
-    firstProvider.addSpanProcessor(new SimpleSpanProcessor(first));
+    const firstProvider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(first)],
+    });
     const next = new InMemorySpanExporter();
-    const nextProvider = new NodeTracerProvider();
-    nextProvider.addSpanProcessor(new SimpleSpanProcessor(next));
+    const nextProvider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(next)],
+    });
     setIntegrationProvider(firstProvider);
     const made = new OpenAIAgentsProcessor();
     setIntegrationProvider(nextProvider);
@@ -313,9 +314,9 @@ describe('OpenAIAgentsProcessor', () => {
     assert.ok(gen, 'generation span missing');
 
     // True 3-level nesting: gen → tool → agent → root
-    assert.equal(gen.parentSpanId, tool.spanContext().spanId);
-    assert.equal(tool.parentSpanId, agent.spanContext().spanId);
-    assert.equal(agent.parentSpanId, root.spanContext().spanId);
+    assert.equal(gen.parentSpanContext?.spanId, tool.spanContext().spanId);
+    assert.equal(tool.parentSpanContext?.spanId, agent.spanContext().spanId);
+    assert.equal(agent.parentSpanContext?.spanId, root.spanContext().spanId);
   });
 
   it('span with no parentId is parented to the trace root', async () => {
@@ -339,7 +340,7 @@ describe('OpenAIAgentsProcessor', () => {
     const step = exporter.getFinishedSpans().find((sp) => sp.name === 'step')!;
     assert.ok(root, 'root missing');
     assert.ok(step, 'step missing');
-    assert.equal(step.parentSpanId, root.spanContext().spanId);
+    assert.equal(step.parentSpanContext?.spanId, root.spanContext().spanId);
   });
 
   it('sets SpanStatusCode.ERROR when span has an error', async () => {

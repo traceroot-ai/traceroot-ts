@@ -10,7 +10,7 @@
   ],
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.6.0"
   },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -45,10 +45,10 @@
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.1",
-    "@opentelemetry/core": "^1.30.1",
-    "@opentelemetry/exporter-trace-otlp-proto": "^0.57.2",
-    "@opentelemetry/resources": "^1.30.1",
-    "@opentelemetry/sdk-trace-base": "^1.30.1",
+    "@opentelemetry/core": "^2.12.2",
+    "@opentelemetry/exporter-trace-otlp-proto": "^0.223.3",
+    "@opentelemetry/resources": "^2.12.2",
+    "@opentelemetry/sdk-trace-base": "^2.12.2",
     "@opentelemetry/semantic-conventions": "^1.40.0"
   },
   "peerDependencies": {

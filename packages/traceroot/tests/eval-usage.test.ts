@@ -74,8 +74,7 @@ function assertCoverage(b: UsageBucket): void {
 }
 
 // A provider that is never registered globally: these tests hand it explicit parent contexts.
-const provider = new BasicTracerProvider();
-provider.addSpanProcessor(collector);
+const provider = new BasicTracerProvider({ spanProcessors: [collector] });
 const tracer = provider.getTracer('usage-test');
 
 function span(attrs: Attributes, parent?: Span, name = 'span'): Span {
@@ -928,7 +927,7 @@ describe('engine: local runs', () => {
       dataset: [{ id: 'x', input: 1 }],
       task: () => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        processors = (globalDelegate() as any)._registeredSpanProcessors;
+        processors = (globalDelegate() as any)._activeSpanProcessor._spanProcessors;
         const s = trace.getTracer('app').startSpan('llm', {
           attributes: { 'openinference.span.kind': 'LLM', 'llm.token_count.prompt': 1 },
         });
@@ -1036,7 +1035,6 @@ describe('engine: local runs', () => {
   });
 
   it('is null and the run stays suppressed when another provider owns the global slot', async () => {
-    const other = new BasicTracerProvider();
     const seen: string[] = [];
     const spy: SpanProcessor = {
       onStart: () => {},
@@ -1044,7 +1042,7 @@ describe('engine: local runs', () => {
       forceFlush: async () => {},
       shutdown: async () => {},
     };
-    other.addSpanProcessor(spy);
+    const other = new BasicTracerProvider({ spanProcessors: [spy] });
     trace.setGlobalTracerProvider(other);
     armLocalCapture();
     assert.equal(globalDelegate(), other);

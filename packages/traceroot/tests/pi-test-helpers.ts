@@ -85,8 +85,7 @@ export function makeRig(config: PiInstrumentationConfig = {}): {
 } {
   trace.disable();
   const capture = new CapturingExporter();
-  const provider = new NodeTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(capture));
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(capture)] });
   provider.register();
   const Session = makeFakeSessionClass();
   const sdk = { AgentSession: Session };

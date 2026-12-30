@@ -29,8 +29,7 @@ import {
 // Shared by the describes below that need to drive instrumentPiCodingAgent() directly.
 function registerCapturingProvider(capture: CapturingExporter): void {
   trace.disable();
-  const provider = new NodeTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(capture));
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(capture)] });
   provider.register();
 }
 
@@ -89,8 +88,7 @@ describe('pi span context parenting', () => {
   function makeSteerRig() {
     trace.disable();
     const capture = new CapturingExporter();
-    const provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(capture));
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(capture)] });
     provider.register();
     const Base = makeFakeSessionClass();
     class SteerAgentSession extends Base {
@@ -181,14 +179,14 @@ describe('pi span context parenting', () => {
     const turn1Tool = capture.spans.find((s) => attrs(s)['gen_ai.tool.call.id'] === 'turn1-tool');
     assert.ok(turn1Tool);
     assert.equal(
-      turn1Tool!.parentSpanId,
+      turn1Tool!.parentSpanContext?.spanId,
       turn1Llm!.spanContext().spanId,
       "turn 1's tool span must stay bound to turn 1's LLM span -- the parent Context was captured at " +
         'tool_execution_start time and is immutable, so it must not silently move onto turn 2 just ' +
         'because state.llmCtx has since been reassigned',
     );
     assert.notEqual(
-      turn1Tool!.parentSpanId,
+      turn1Tool!.parentSpanContext?.spanId,
       turn2Llm!.spanContext().spanId,
       "turn 1's tool span must never parent under turn 2's LLM span",
     );
@@ -216,7 +214,7 @@ describe('pi span context parenting', () => {
     const llmSpan = capture.spans.find((s) => attrs(s)['openinference.span.kind'] === 'LLM');
     assert.ok(llmSpan, 'the stray message still produces an LLM span');
     assert.equal(
-      llmSpan!.parentSpanId,
+      llmSpan!.parentSpanContext?.spanId,
       undefined,
       'with no rootCtx, the LLM span must start a fresh standalone trace (ROOT_CONTEXT), not ' +
         'silently attach to whatever span the host process happens to have ambiently active',
@@ -617,7 +615,7 @@ describe('pi dangling-span sweep deduplication', () => {
       'the active LLM span must not have been swept by the steer call',
     );
     assert.equal(
-      llmSpan!.parentSpanId,
+      llmSpan!.parentSpanContext?.spanId,
       root.spanContext().spanId,
       'the LLM span must remain a child of the single intact root',
     );
@@ -660,7 +658,7 @@ describe('pi dangling-span sweep deduplication', () => {
       "the tool span must be force-closed by finalize's pre-close sweep",
     );
     assert.equal(
-      toolSpan!.parentSpanId,
+      toolSpan!.parentSpanContext?.spanId,
       rootSpan!.spanContext().spanId,
       'the force-closed tool span must still be parented under the root',
     );
@@ -964,12 +962,12 @@ describe('pi instrumentation edge cases', () => {
       "attempt 2's LLM span must NOT be ERROR -- it is the successful retry",
     );
     assert.equal(
-      errorLlm!.parentSpanId,
+      errorLlm!.parentSpanContext?.spanId,
       root.spanContext().spanId,
       "attempt 1's (failed) LLM span must parent under the single shared root, not a discarded one",
     );
     assert.equal(
-      okLlm!.parentSpanId,
+      okLlm!.parentSpanContext?.spanId,
       root.spanContext().spanId,
       "attempt 2's (succeeded) LLM span must parent under the SAME single shared root as attempt 1",
     );
@@ -1032,8 +1030,7 @@ describe('pi close-root-span backward scan', () => {
   // non-assistant messages; it only stamps output.value, so the test ends the span explicitly.
   it('stampRootOutput still finds the last assistant message when later messages are not assistant messages', () => {
     const capture = new CapturingExporter();
-    const provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(capture));
+    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(capture)] });
     const tracer = provider.getTracer('close-root-span-backward-scan-test');
     const span = tracer.startSpan('AgentSession.prompt');
 
@@ -1068,8 +1065,9 @@ describe('pi tracer reresolution', () => {
 
   function registerProvider(): { provider: NodeTracerProvider; exporter: InMemorySpanExporter } {
     const exporter = new InMemorySpanExporter();
-    const provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    const provider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+    });
     provider.register();
     return { provider, exporter };
   }

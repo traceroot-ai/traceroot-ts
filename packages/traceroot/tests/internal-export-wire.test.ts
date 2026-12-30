@@ -5,28 +5,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createRequire } from 'node:module';
 import { gunzipSync } from 'node:zlib';
 import { trace } from '@opentelemetry/api';
 import { TraceRoot, _resetForTesting } from '../src/traceroot';
 import { startSpan, _resetSpansState } from '../src/spans';
 import { isInternalMode } from '../src/trace-id';
+import { ExportTraceServiceRequest } from './otlp-test-decoder';
 
 const FORCED = 'feedfacefeedfacefeedfacefeedface';
 const FORCED_B = 'beefbeefbeefbeefbeefbeefbeefbeef';
-
-// The OTLP protobuf request decoder is not exported by the exporter package;
-// reach the transformer's generated root through the exporter's own module
-// resolution (test-only — production code never touches these internals).
-const exporterRequire = createRequire(
-  createRequire(__filename).resolve('@opentelemetry/exporter-trace-otlp-proto'),
-);
-const transformerRequire = createRequire(
-  exporterRequire.resolve('@opentelemetry/otlp-transformer'),
-);
-const protoRoot = transformerRequire('@opentelemetry/otlp-transformer/build/src/generated/root');
-const ExportTraceServiceRequest =
-  protoRoot.opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest;
 
 interface ProtoAttribute {
   key: string;

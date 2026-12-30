@@ -23,8 +23,7 @@ describe('observe()', () => {
 
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
   });
 
@@ -137,7 +136,7 @@ describe('observe()', () => {
     assert.equal(spans.length, 2);
     const parent = spans.find((s) => s.name === 'parent')!;
     const child = spans.find((s) => s.name === 'child')!;
-    assert.equal(child.parentSpanId, parent.spanContext().spanId);
+    assert.equal(child.parentSpanContext?.spanId, parent.spanContext().spanId);
   });
 
   it('records metadata attribute when metadata is provided', async () => {
@@ -303,7 +302,7 @@ describe('observe()', () => {
     assert.ok(parent, 'gen-parent span should exist');
     assert.ok(child, 'child-in-gen span should exist');
     // The child must be parented under the generator span
-    assert.equal(child.parentSpanId, parent.spanContext().spanId);
+    assert.equal(child.parentSpanContext?.spanId, parent.spanContext().spanId);
   });
 
   it('auto-initializes when TRACEROOT_API_KEY is set and SDK is not yet initialized', async () => {
@@ -338,8 +337,10 @@ describe('observe() trace-id forcing', () => {
     exporter = new InMemorySpanExporter();
     // Forcing generator must be on the globally registered provider; initialize()
     // below only flips internal-mode state (its register() is a silent no-op).
-    provider = new NodeTracerProvider({ idGenerator: new ContextIdGenerator() });
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({
+      idGenerator: new ContextIdGenerator(),
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+    });
     provider.register();
   });
 
@@ -361,7 +362,7 @@ describe('observe() trace-id forcing', () => {
     const root = exporter.getFinishedSpans().find((s) => s.name === 'run');
     assert.ok(root);
     assert.equal(root.spanContext().traceId, A);
-    assert.equal(root.parentSpanId, undefined);
+    assert.equal(root.parentSpanContext?.spanId, undefined);
   });
 
   it('concurrency: interleaved forced observe() calls keep their own ids', async () => {
@@ -397,7 +398,7 @@ describe('observe() trace-id forcing', () => {
     const root = exporter.getFinishedSpans().find((s) => s.name === 'gen-run');
     assert.ok(root);
     assert.equal(root.spanContext().traceId, A);
-    assert.equal(root.parentSpanId, undefined);
+    assert.equal(root.parentSpanContext?.spanId, undefined);
   });
 
   it('public mode: warns and does not force', async () => {

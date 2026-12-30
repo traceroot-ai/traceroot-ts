@@ -40,8 +40,7 @@ function appProvider(): { provider: BasicTracerProvider; exported: string[] } {
     forceFlush: async () => {},
     shutdown: async () => {},
   };
-  const provider = new BasicTracerProvider();
-  provider.addSpanProcessor(spy);
+  const provider = new BasicTracerProvider({ spanProcessors: [spy] });
   return { provider, exported };
 }
 

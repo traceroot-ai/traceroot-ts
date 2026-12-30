@@ -503,7 +503,7 @@ export class UsageCollector implements SpanProcessor {
       const scope = scopes.getStore();
       if (scope === undefined) return;
       const spanId = span.spanContext().spanId;
-      const parent = span.parentSpanId;
+      const parent = span.parentSpanContext?.spanId;
       if (scope.recorder._started(spanId, parent, scope.role)) this.tracked.set(spanId, scope);
     } catch {
       // Usage capture must never break the span it observes.

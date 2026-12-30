@@ -581,12 +581,15 @@ describe("shutdown() and an app's own OpenTelemetry", () => {
   /** The app's provider, with the names of the spans it exports. */
   function appProvider(): { provider: NodeTracerProvider; exported: string[] } {
     const exported: string[] = [];
-    const provider = new NodeTracerProvider();
-    provider.addSpanProcessor({
-      onStart: () => {},
-      onEnd: (span: ReadableSpan) => void exported.push(span.name),
-      forceFlush: async () => {},
-      shutdown: async () => {},
+    const provider = new NodeTracerProvider({
+      spanProcessors: [
+        {
+          onStart: () => {},
+          onEnd: (span: ReadableSpan) => void exported.push(span.name),
+          forceFlush: async () => {},
+          shutdown: async () => {},
+        },
+      ],
     });
     return { provider, exported };
   }
