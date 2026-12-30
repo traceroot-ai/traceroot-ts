@@ -111,6 +111,58 @@ describe('getSpanAttributes()', () => {
     assert.ok(attrs['output.value']);
   });
 
+  it("generation: reads a chat completion's usage when the span has none", () => {
+    const attrs = getSpanAttributes({
+      type: 'generation',
+      output: [{ usage: { prompt_tokens: 598, completion_tokens: 53 } }],
+    });
+    assert.equal(attrs['llm.token_count.prompt'], 598);
+    assert.equal(attrs['llm.token_count.completion'], 53);
+  });
+
+  it('generation: leaves out token counts that are negative or not finite', () => {
+    const valid = (value: unknown) =>
+      value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+    for (const [prompt, completion] of [
+      [-1, 53],
+      [Number.NaN, 53],
+      [598, -1],
+      [598, Number.POSITIVE_INFINITY],
+    ]) {
+      for (const attrs of [
+        getSpanAttributes({
+          type: 'generation',
+          output: [{ usage: { prompt_tokens: prompt, completion_tokens: completion } }],
+        }),
+        getSpanAttributes({
+          type: 'generation',
+          usage: { input_tokens: prompt, output_tokens: completion },
+        }),
+      ]) {
+        assert.ok(valid(attrs['llm.token_count.prompt']), `prompt ${prompt}`);
+        assert.ok(valid(attrs['llm.token_count.completion']), `completion ${completion}`);
+        if (prompt === 598) assert.equal(attrs['llm.token_count.prompt'], 598);
+      }
+    }
+  });
+
+  it('response: leaves out cached and reasoning counts that are negative or not finite', () => {
+    const attrs = getSpanAttributes({
+      type: 'response',
+      _response: {
+        usage: {
+          input_tokens: 598,
+          input_tokens_details: { cached_tokens: -1 },
+          output_tokens: 53,
+          output_tokens_details: { reasoning_tokens: Number.NaN },
+        },
+      },
+    } as never);
+    assert.equal(attrs['llm.token_count.prompt'], 598);
+    assert.equal(attrs['llm.token_count.prompt_details.cache_read'], undefined);
+    assert.equal(attrs['llm.token_count.completion_details.reasoning'], undefined);
+  });
+
   it('generation: omits token counts when usage absent', () => {
     const attrs = getSpanAttributes({ type: 'generation' });
     assert.equal(attrs['llm.token_count.prompt'], undefined);
