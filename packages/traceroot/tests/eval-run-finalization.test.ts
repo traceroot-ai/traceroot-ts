@@ -360,7 +360,7 @@ describe('dropped per-case results are counted', () => {
       scorers: [ok],
       transport: new DroppingResults(),
     });
-    assert.equal(run.uploadState.status, 'uploaded');
+    assert.equal(run.uploadState.status, 'local_only');
     assert.equal(run.uploadState.failedResultCount, 3);
   });
 

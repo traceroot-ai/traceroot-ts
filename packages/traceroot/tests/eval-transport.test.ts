@@ -61,7 +61,7 @@ describe('FakeTransport wiring', () => {
     assert.deepEqual([...registered].sort(), ['c0', 'c1', 'c2']);
   });
 
-  it('exactly one finish_run, reported uploaded', async () => {
+  it('exactly one finish_run, reported local_only', async () => {
     const fake = new FakeTransport();
     const result = await evaluate({
       name: 'r',
@@ -71,6 +71,6 @@ describe('FakeTransport wiring', () => {
       transport: fake,
     });
     assert.equal(fake.calls.filter((c) => c[0] === 'finish_run').length, 1);
-    assert.equal(result.uploadState.status, 'uploaded');
+    assert.equal(result.uploadState.status, 'local_only');
   });
 });

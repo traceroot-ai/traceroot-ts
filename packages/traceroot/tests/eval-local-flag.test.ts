@@ -128,6 +128,8 @@ describe('local runs fully and reports nothing', () => {
     // A non-uploaded run: no server run id and no dashboard to link to.
     assert.equal(result.runId, null);
     assert.equal(result.uploadState.dashboardUrl, null);
+    assert.equal(result.uploadState.status, 'local_only');
+    assert.match(result.summary(), /upload=local_only/);
   });
 
   it('the run is recorded in memory', async () => {

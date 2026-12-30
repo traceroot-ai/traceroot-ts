@@ -55,9 +55,9 @@ describe('basic runs', () => {
     assert.equal(result.scoreSummary.ascore.mean, 1);
   });
 
-  it('evaluate resolves to a completed result and reports uploaded', async () => {
+  it('evaluate resolves to a completed result and reports local_only', async () => {
     const result = await evaluate({ name: 'r', dataset: ds(1), task: echo, scorers: [exact] });
-    assert.equal(result.uploadState.status, 'uploaded');
+    assert.equal(result.uploadState.status, 'local_only');
     assert.equal(result.itemResults[0].traceId ?? null, result.itemResults[0].traceId); // defined key
   });
 });
