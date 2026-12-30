@@ -4,6 +4,7 @@ import { OUTPUT_VALUE } from '@arizeai/openinference-semantic-conventions';
 import { applyCommonAttributes, trySerialize } from './attributes';
 import { _getSdkTracer, _isGlobalAutoInitSuppressed, _isTracingOffOnPurpose } from './spans';
 import { ObserveOptions } from './types';
+import { SPAN_CANCELLED } from './constants';
 import {
   assertValidTraceId,
   forcedTraceRootContext,
@@ -134,8 +135,7 @@ async function _observeRegular<A extends unknown[], T>(
       }
       return result;
     } catch (err) {
-      span.recordException(err instanceof Error ? err : new Error(String(err)));
-      span.setStatus({ code: SpanStatusCode.ERROR });
+      _recordFailure(span, err);
       throw err;
     } finally {
       span.end();
@@ -240,12 +240,50 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
       if (serialized !== undefined) span.setAttribute(OUTPUT_VALUE, serialized);
     }
   } catch (err) {
-    span.recordException(err instanceof Error ? err : new Error(String(err)));
-    span.setStatus({ code: SpanStatusCode.ERROR });
+    _recordFailure(span, err);
     throw err;
   } finally {
     span.end();
   }
+}
+
+/**
+ * True for the error an AbortSignal raises when the caller aborts (fetch, timers/promises,
+ * most SDKs that accept `signal`). Matched by name, since it is a DOMException in some
+ * runtimes and a plain Error in others. A `TimeoutError` from AbortSignal.timeout() is not
+ * included: a deadline being missed is a failure, not a deliberate stop.
+ *
+ * Only aborts that surface as an `AbortError` are recognized. `controller.abort(reason)`
+ * with a custom reason makes fetch (and anything else that rejects with `signal.reason`)
+ * reject with that reason itself, which can't be told apart from any other error here, so
+ * it is still recorded as ERROR. To have such an abort marked cancelled, call `abort()`
+ * with no reason or with `new DOMException(message, 'AbortError')`.
+ */
+function _isAbort(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const { name, cause } = err as { name?: unknown; cause?: unknown };
+  if (name !== 'AbortError') return false;
+  // Node's timers/promises (and others) wrap a timed-out signal as an AbortError whose
+  // cause is the signal's TimeoutError; that is still a timeout.
+  const causeName =
+    typeof cause === 'object' && cause !== null ? (cause as { name?: unknown }).name : undefined;
+  return causeName !== 'TimeoutError';
+}
+
+/**
+ * Record why an observed call did not finish. An abort is usually deliberate (a user
+ * interrupt, a coordinator dropping a sub-agent), so it is marked cancelled and left
+ * without ERROR status, matching how traceroot-py records asyncio cancellation; anything
+ * else is an error.
+ */
+function _recordFailure(span: OtelSpan, err: unknown): void {
+  if (_isAbort(err)) {
+    span.setAttribute(SPAN_CANCELLED, true);
+    span.addEvent('cancelled');
+    return;
+  }
+  span.recordException(err instanceof Error ? err : new Error(String(err)));
+  span.setStatus({ code: SpanStatusCode.ERROR });
 }
 
 /** @internal — reset module state between tests */

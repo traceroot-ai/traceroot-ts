@@ -17,6 +17,8 @@ export const OI_INPUT_VALUE = 'input.value';
 export const OI_OUTPUT_VALUE = 'output.value';
 export const SPAN_METADATA = 'traceroot.span.metadata';
 export const SPAN_TAGS = 'traceroot.span.tags';
+// True when an observe() call was aborted before it finished (see observe.ts).
+export const SPAN_CANCELLED = 'traceroot.span.cancelled';
 export const AGENT_NAME = 'agent.name';
 export const TOOL_NAME = 'tool.name';
 
@@ -58,6 +60,7 @@ export const SpanAttributes = {
   SPAN_OUTPUT: OI_OUTPUT_VALUE, // OpenInference
   SPAN_METADATA,
   SPAN_TAGS,
+  SPAN_CANCELLED,
 
   // LLM-specific
   LLM_MODEL,
