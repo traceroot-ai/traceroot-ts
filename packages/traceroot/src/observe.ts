@@ -2,7 +2,12 @@
 import { context, Context, Span as OtelSpan, SpanStatusCode, trace } from '@opentelemetry/api';
 import { OUTPUT_VALUE } from '@arizeai/openinference-semantic-conventions';
 import { applyCommonAttributes, trySerialize } from './attributes';
-import { _getSdkTracer, _isGlobalAutoInitSuppressed, _isTracingOffOnPurpose } from './spans';
+import {
+  _getSdkTracer,
+  _isGlobalAutoInitSuppressed,
+  _isTracingOffOnPurpose,
+  toException,
+} from './spans';
 import { ObserveOptions } from './types';
 import {
   assertValidTraceId,
@@ -134,7 +139,7 @@ async function _observeRegular<A extends unknown[], T>(
       }
       return result;
     } catch (err) {
-      span.recordException(err instanceof Error ? err : new Error(String(err)));
+      span.recordException(toException(err));
       span.setStatus({ code: SpanStatusCode.ERROR });
       throw err;
     } finally {
@@ -240,7 +245,7 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
       if (serialized !== undefined) span.setAttribute(OUTPUT_VALUE, serialized);
     }
   } catch (err) {
-    span.recordException(err instanceof Error ? err : new Error(String(err)));
+    span.recordException(toException(err));
     span.setStatus({ code: SpanStatusCode.ERROR });
     throw err;
   } finally {
