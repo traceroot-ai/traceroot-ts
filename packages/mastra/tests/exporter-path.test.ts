@@ -589,3 +589,18 @@ describe('attribute co-existence', () => {
     assert.deepEqual(attrs['traceroot.span.ids_path'], []);
   });
 });
+
+describe('TraceRootExporter host', () => {
+  it('uses the default host when TRACEROOT_HOST_URL is empty', () => {
+    const saved = process.env['TRACEROOT_HOST_URL'];
+    process.env['TRACEROOT_HOST_URL'] = '';
+    try {
+      const { exporter } = makeRig();
+      const { resolvedConfig } = exporter as unknown as { resolvedConfig: { endpoint: string } };
+      assert.equal(resolvedConfig.endpoint, 'https://app.traceroot.ai/api/v1/public/traces');
+    } finally {
+      if (saved === undefined) delete process.env['TRACEROOT_HOST_URL'];
+      else process.env['TRACEROOT_HOST_URL'] = saved;
+    }
+  });
+});
