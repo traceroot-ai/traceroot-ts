@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import vm from 'node:vm';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import {
@@ -8,6 +9,7 @@ import {
   captureSourceLocation,
   harvestCiGitContext,
   gitContextFromFiles,
+  _relativePath,
 } from '../src/git_context';
 
 describe('autoDetectGitContext()', () => {
@@ -197,5 +199,58 @@ describe('captureSourceLocation()', () => {
         `functionName should include "myTestFn", got: ${result.functionName}`,
       );
     }
+  });
+
+  it('skips Windows-backslash node_modules and SDK frames and falls through to caller', () => {
+    const skippedFrames = [
+      'C:\\app\\node_modules\\x\\index.js',
+      'C:\\repo\\packages\\traceroot\\src\\observe.ts',
+      'C:\\repo\\packages\\traceroot\\dist\\index.js',
+    ];
+    for (const filename of skippedFrames) {
+      const fn = vm.runInNewContext(
+        '(function innerSdkFrame(capture) { return capture(); })',
+        {},
+        { filename },
+      ) as (capture: typeof captureSourceLocation) => ReturnType<typeof captureSourceLocation>;
+
+      function outerUserCaller() {
+        return fn(captureSourceLocation);
+      }
+
+      const loc = outerUserCaller();
+      assert.equal(
+        loc.functionName,
+        'outerUserCaller',
+        `expected frame ${filename} to be skipped, got functionName=${loc.functionName}`,
+      );
+    }
+
+    const userFrameFn = vm.runInNewContext(
+      '(function userHandler(capture) { return capture(); })',
+      {},
+      { filename: 'C:\\app\\src\\handler.ts' },
+    ) as (capture: typeof captureSourceLocation) => ReturnType<typeof captureSourceLocation>;
+    const userLoc = userFrameFn(captureSourceLocation);
+    assert.equal(userLoc.functionName, 'userHandler');
+    assert.equal(userLoc.line, 1);
+  });
+});
+
+describe('_relativePath()', () => {
+  it('resolves POSIX and Windows backslash/drive-case paths to forward-slash relative paths', () => {
+    assert.equal(_relativePath('/work/repo/src/app.ts', '/work/repo'), 'src/app.ts');
+    assert.equal(_relativePath('/src/app.ts', '/'), 'src/app.ts');
+    assert.equal(
+      _relativePath('c:\\Users\\me\\repo\\tests\\sub\\x.ts', 'C:/Users/me/repo'),
+      'tests/sub/x.ts',
+    );
+    assert.equal(_relativePath('C:\\app\\index.ts', 'C:/'), 'app/index.ts');
+  });
+
+  it('rejects sibling directories sharing a prefix and missing git roots', () => {
+    assert.equal(_relativePath('/work/repo-other/app.js', '/work/repo'), undefined);
+    assert.equal(_relativePath('C:\\app-other\\index.ts', 'C:/app'), undefined);
+    assert.equal(_relativePath('C:\\app\\index.ts', undefined), undefined);
   });
 });
