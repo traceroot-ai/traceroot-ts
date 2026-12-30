@@ -492,6 +492,8 @@ export class PlatformTransport implements EvalTransport {
    *  same split as a scorer's key). Defaults to the name at registration, so a caller who never
    *  sets one is unaffected; set it to group runs across renames and across SDKs. */
   evaluationKey: string | null;
+  /** The number of cases this run plans to score; sent as `case_count` at registration. */
+  caseCount: number | null = null;
   /** Bounded retry for run registration/completion only (see requestWithRetry). */
   retryAttempts = RETRY_ATTEMPTS;
   retryBaseDelayMs = RETRY_BASE_DELAY_MS;
@@ -619,6 +621,7 @@ export class PlatformTransport implements EvalTransport {
       scorers: this.scorerRefs(),
     };
     if (this.datasetVersionId !== null) body.dataset_version_id = this.datasetVersionId;
+    if (this.caseCount !== null) body.case_count = this.caseCount;
     // Idempotency key: prefer the caller's, else our own, else a FRESH one — always sent, so a
     // registration retry (after a lost response) can never create a SECOND run. evaluate()/upload()
     // always supply a clientRunId; this covers a bare createRun().

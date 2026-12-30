@@ -384,6 +384,8 @@ export class CancelledError extends Error {
   /** Whether LLM usage capture was active, so a partial result with no finished case still
    *  reports zero calls rather than "not captured". */
   usageCaptured?: boolean;
+  /** The number of cases the cancelled run planned to score. */
+  caseCount?: number;
 }
 
 /** Race `p` against the case's shared deadline. `deadline` is an absolute performance.now() ms
@@ -902,6 +904,11 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
       (active as PlatformTransport).evaluationKey = options.evaluationKey;
     }
 
+    // A transport can be reused across runs with different selections.
+    if ('caseCount' in active) {
+      (active as PlatformTransport).caseCount = cases.length;
+    }
+
     // A reported run's structural spans export and are linked to its results. A local run gets a
     // non-exporting tracer: the span tree carries the case input and the task output as span I/O, so
     // exporting it would send off-process exactly the payloads `local: true` promises to keep in.
@@ -1141,6 +1148,7 @@ export async function evaluateAsync(options: EvaluateOptions): Promise<EvalRunRe
     err.runId = active.runId ?? null;
     err.uploadState = uploadState;
     err.usageCaptured = usageCaptured;
+    err.caseCount = cases.length;
     // Undefined unless closing the run failed or wasn't acknowledged in time (closeConfirmed is
     // then false): the run may still be 'running' on the platform, and that is worth handing back
     // with the cancellation.

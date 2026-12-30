@@ -492,6 +492,11 @@ export class EvalRunResult {
       const withSpecs = active as { scorerSpecs?: ScorerSpec[] };
       if (withSpecs.scorerSpecs === undefined) withSpecs.scorerSpecs = this.scorerSpecs;
     }
+    if ('caseCount' in active) {
+      (active as { caseCount: number | null }).caseCount = this.dataset
+        ? this.dataset.caseCount
+        : null;
+    }
     const datasetName = this.dataset ? this.dataset.datasetId : '<inline>';
     // Preserve the run's metadata/provenance on re-upload instead of registering with null.
     const run = await active.createRun(this.name, datasetName, this.metadata, this.localRunId);
