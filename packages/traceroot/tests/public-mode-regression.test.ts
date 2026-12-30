@@ -8,7 +8,6 @@
 import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createRequire } from 'node:module';
 import { gunzipSync } from 'node:zlib';
 import { context, propagation, trace } from '@opentelemetry/api';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
@@ -19,6 +18,7 @@ import { ContextIdGenerator } from '../src/trace-id';
 import { PROJECT_ID_ATTR } from '../src/project-id';
 import { _resetSpansState, startSpan } from '../src/spans';
 import { observe } from '../src/observe';
+import { ExportTraceServiceRequest } from './otlp-test-decoder';
 
 /**
  * Register an in-memory pipeline mirroring initialize()'s stack, without any real
@@ -30,13 +30,15 @@ function registerHarness(): {
   provider: NodeTracerProvider;
 } {
   const exporter = new InMemorySpanExporter();
-  const provider = new NodeTracerProvider({ idGenerator: new ContextIdGenerator() });
-  provider.addSpanProcessor(
-    new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), {
-      environment: 'prod',
-      globalAttributes: { 'traceroot.source': 'detector' },
-    }),
-  );
+  const provider = new NodeTracerProvider({
+    idGenerator: new ContextIdGenerator(),
+    spanProcessors: [
+      new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), {
+        environment: 'prod',
+        globalAttributes: { 'traceroot.source': 'detector' },
+      }),
+    ],
+  });
   provider.register();
   return { exporter, provider };
 }
@@ -109,7 +111,7 @@ describe('public mode: startSpan()/child handles export normally', () => {
     assert.ok(rootSpan && childSpan);
     assert.equal(rootSpan.attributes[PROJECT_ID_ATTR], undefined);
     assert.equal(childSpan.attributes[PROJECT_ID_ATTR], undefined);
-    assert.equal(childSpan.parentSpanId, rootSpan.spanContext().spanId);
+    assert.equal(childSpan.parentSpanContext?.spanId, rootSpan.spanContext().spanId);
   });
 });
 
@@ -164,21 +166,6 @@ describe('public mode: existing span enrichment is intact', () => {
 });
 
 // --- Wire-level: real TraceRoot.initialize() against a capture server -------------
-
-// The OTLP protobuf request decoder is not exported by the exporter package;
-// reach the transformer's generated root through the exporter's own module
-// resolution (test-only — production code never touches these internals). Copied
-// locally rather than exported from internal-export-wire.test.ts to keep each
-// wire-level test file self-contained.
-const exporterRequire = createRequire(
-  createRequire(__filename).resolve('@opentelemetry/exporter-trace-otlp-proto'),
-);
-const transformerRequire = createRequire(
-  exporterRequire.resolve('@opentelemetry/otlp-transformer'),
-);
-const protoRoot = transformerRequire('@opentelemetry/otlp-transformer/build/src/generated/root');
-const ExportTraceServiceRequest =
-  protoRoot.opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest;
 
 interface ProtoAttribute {
   key: string;

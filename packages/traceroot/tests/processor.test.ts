@@ -38,8 +38,7 @@ describe('TraceRootSpanProcessor', () => {
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
     const inner = new SimpleSpanProcessor(exporter);
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new TraceRootSpanProcessor(inner));
+    provider = new NodeTracerProvider({ spanProcessors: [new TraceRootSpanProcessor(inner)] });
     provider.register();
   });
 
@@ -297,12 +296,13 @@ describe('TraceRootSpanProcessor globalAttributes (integration)', () => {
 
   function setup(makeInner: (e: InMemorySpanExporter) => SpanProcessor): void {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(
-      new TraceRootSpanProcessor(makeInner(exporter), {
-        globalAttributes: { 'traceroot.source': 'detector' },
-      }),
-    );
+    provider = new NodeTracerProvider({
+      spanProcessors: [
+        new TraceRootSpanProcessor(makeInner(exporter), {
+          globalAttributes: { 'traceroot.source': 'detector' },
+        }),
+      ],
+    });
     provider.register();
   }
 
@@ -354,10 +354,11 @@ describe('TraceRootSpanProcessor exportSpan', () => {
 
   function register(exportSpan: (span: { name: string }) => boolean): void {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(
-      new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), { exportSpan }),
-    );
+    provider = new NodeTracerProvider({
+      spanProcessors: [
+        new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), { exportSpan }),
+      ],
+    });
     provider.register();
   }
 
@@ -392,7 +393,7 @@ describe('TraceRootSpanProcessor exportSpan', () => {
     });
     const [child] = exporter.getFinishedSpans();
     assert.equal(child.name, 'kept-child');
-    assert.equal(child.parentSpanId, parentId);
+    assert.equal(child.parentSpanContext?.spanId, parentId);
   });
 
   it('a throwing predicate exports the span rather than failing the host', () => {
@@ -409,14 +410,16 @@ describe('TraceRootSpanProcessor redact', () => {
   let exporter: InMemorySpanExporter;
   let provider: NodeTracerProvider;
 
-  function register(redact?: Redact): void {
+  function register(redact?: Redact, siblings: SpanProcessor[] = []): void {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
     // Wired the way initialize() does: redact wraps traceroot's exporter.
     const traceRootExporter = redact ? new RedactingSpanExporter(exporter, redact) : exporter;
-    provider.addSpanProcessor(
-      new TraceRootSpanProcessor(new SimpleSpanProcessor(traceRootExporter)),
-    );
+    provider = new NodeTracerProvider({
+      spanProcessors: [
+        new TraceRootSpanProcessor(new SimpleSpanProcessor(traceRootExporter)),
+        ...siblings,
+      ],
+    });
     provider.register();
   }
 
@@ -440,9 +443,11 @@ describe('TraceRootSpanProcessor redact', () => {
   });
 
   it('exports the redacted attributes and leaves the original span untouched', async () => {
-    register((attrs) => ({ ...attrs, 'user.email': '[email]' }));
     const sibling = new InMemorySpanExporter();
-    provider.addSpanProcessor(new SimpleSpanProcessor(sibling));
+    register(
+      (attrs) => ({ ...attrs, 'user.email': '[email]' }),
+      [new SimpleSpanProcessor(sibling)],
+    );
     trace.getTracer('test').startActiveSpan('pii', (span) => {
       span.setAttribute('user.email', 'a@b.com');
       span.end();
@@ -457,12 +462,14 @@ describe('TraceRootSpanProcessor redact', () => {
   });
 
   it('a redact that mutates an array in place leaves the original span unchanged', async () => {
-    register((attrs) => {
-      (attrs['user.tags'] as string[])[0] = '[tag]';
-      return attrs;
-    });
     const sibling = new InMemorySpanExporter();
-    provider.addSpanProcessor(new SimpleSpanProcessor(sibling));
+    register(
+      (attrs) => {
+        (attrs['user.tags'] as string[])[0] = '[tag]';
+        return attrs;
+      },
+      [new SimpleSpanProcessor(sibling)],
+    );
     trace.getTracer('test').startActiveSpan('tags', (span) => {
       span.setAttribute('user.tags', ['vip']);
       span.end();
@@ -785,6 +792,7 @@ describe('TraceRootSpanProcessor redact', () => {
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(exporter.getFinishedSpans().length, 0);
     t.mock.timers.tick(1);
+    t.mock.timers.reset(); // forceFlush waits for the exporter, which answers from a timer
     await provider.forceFlush();
     answer({ 'user.email': 'a@b.com' });
     await provider.forceFlush();
