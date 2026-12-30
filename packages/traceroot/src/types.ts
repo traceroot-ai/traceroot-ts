@@ -153,7 +153,8 @@ export interface InitializeOptions {
   logLevel?: 'debug' | 'info' | 'warn' | 'error';
   /**
    * Disable all tracing. Falls back to TRACEROOT_ENABLED env var ('false' disables).
-   * When false, initialize() is a no-op and no spans are recorded.
+   * When false, initialize() is a no-op and no spans are recorded. If tracing has already
+   * started, it stays on until shutdown().
    */
   enabled?: boolean;
   /**

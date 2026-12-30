@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { context, propagation, trace } from '@opentelemetry/api';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import type { SpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { wireClaudeAgentSDKInstrumentation } from '../src/claude-agent-sdk';
+import { setIntegrationProvider } from '../src/integration-tracer';
 
 type HookInput = Record<string, unknown>;
 type HookCallback = (input: HookInput, toolUseId?: string) => Promise<Record<string, unknown>>;
@@ -53,19 +55,35 @@ describe('Claude Agent SDK instrumentation', () => {
   let exporter: InMemorySpanExporter;
   let provider: NodeTracerProvider;
 
-  beforeEach(() => {
-    exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+  function registerProvider(...extraProcessors: SpanProcessor[]): void {
+    provider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(exporter), ...extraProcessors],
+    });
     provider.register();
-  });
+  }
 
-  afterEach(async () => {
+  async function unregisterProvider(): Promise<void> {
     await provider.shutdown();
-    exporter.reset();
     trace.disable();
     context.disable();
     propagation.disable();
+  }
+
+  // OpenTelemetry 2 takes span processors only when the provider is made.
+  async function useProcessor(processor: SpanProcessor): Promise<void> {
+    await unregisterProvider();
+    exporter = new InMemorySpanExporter();
+    registerProvider(processor);
+  }
+
+  beforeEach(() => {
+    exporter = new InMemorySpanExporter();
+    registerProvider();
+  });
+
+  afterEach(async () => {
+    await unregisterProvider();
+    exporter.reset();
   });
 
   it('emits a bare Claude Agent SDK tree with models and cache tokens', async () => {
@@ -211,18 +229,18 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.ok(webSearch, 'WebSearch missing');
     assert.equal(llmSpans.length, 2);
 
-    assert.equal(query.parentSpanId, rootSpan.spanContext().spanId);
-    assert.equal(agent.parentSpanId, query.spanContext().spanId);
-    assert.equal(subagent.parentSpanId, agent.spanContext().spanId);
+    assert.equal(query.parentSpanContext?.spanId, rootSpan.spanContext().spanId);
+    assert.equal(agent.parentSpanContext?.spanId, query.spanContext().spanId);
+    assert.equal(subagent.parentSpanContext?.spanId, agent.spanContext().spanId);
     const opus = llmSpans.find((s) => s.attributes['llm.model_name'] === 'claude-opus-4-7')!;
     const haiku = llmSpans.find(
       (s) => s.attributes['llm.model_name'] === 'claude-haiku-4-5-20251001',
     )!;
     assert.ok(opus, 'opus LLM span missing');
     assert.ok(haiku, 'haiku LLM span missing');
-    assert.equal(opus.parentSpanId, query.spanContext().spanId);
-    assert.equal(haiku.parentSpanId, subagent.spanContext().spanId);
-    assert.equal(webSearch.parentSpanId, subagent.spanContext().spanId);
+    assert.equal(opus.parentSpanContext?.spanId, query.spanContext().spanId);
+    assert.equal(haiku.parentSpanContext?.spanId, subagent.spanContext().spanId);
+    assert.equal(webSearch.parentSpanContext?.spanId, subagent.spanContext().spanId);
     assert.ok(spanDurationMs(opus) > 0, 'opus LLM span should have inferred duration');
     assert.ok(spanDurationMs(haiku) > 0, 'haiku LLM span should have inferred duration');
     assert.ok(
@@ -386,8 +404,8 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.ok(subagent, 'Subagent missing');
     assert.ok(webSearch, 'WebSearch missing');
     assert.ok(haiku, 'Haiku LLM span missing');
-    assert.equal(webSearch.parentSpanId, subagent.spanContext().spanId);
-    assert.equal(haiku.parentSpanId, subagent.spanContext().spanId);
+    assert.equal(webSearch.parentSpanContext?.spanId, subagent.spanContext().spanId);
+    assert.equal(haiku.parentSpanContext?.spanId, subagent.spanContext().spanId);
   });
 
   it('parents non-delegation tools under the active LLM when assistant usage arrives first', async () => {
@@ -479,7 +497,7 @@ describe('Claude Agent SDK instrumentation', () => {
 
     assert.ok(webSearch, 'WebSearch missing');
     assert.ok(haiku, 'Haiku LLM span missing');
-    assert.equal(webSearch.parentSpanId, haiku.spanContext().spanId);
+    assert.equal(webSearch.parentSpanContext?.spanId, haiku.spanContext().spanId);
   });
 
   it('does not parent later tools under an already-ended LLM span', async () => {
@@ -584,8 +602,8 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.ok(subagent, 'Subagent missing');
     assert.ok(webSearch, 'WebSearch missing');
     assert.ok(haiku, 'Haiku LLM span missing');
-    assert.equal(webSearch.parentSpanId, subagent.spanContext().spanId);
-    assert.notEqual(webSearch.parentSpanId, haiku.spanContext().spanId);
+    assert.equal(webSearch.parentSpanContext?.spanId, subagent.spanContext().spanId);
+    assert.notEqual(webSearch.parentSpanContext?.spanId, haiku.spanContext().spanId);
   });
 
   it('keeps Agent and Bash as task siblings even when an LLM span is active', async () => {
@@ -646,10 +664,38 @@ describe('Claude Agent SDK instrumentation', () => {
     assert.ok(agent, 'Agent missing');
     assert.ok(bash, 'Bash missing');
     assert.ok(llm, 'LLM missing');
-    assert.equal(agent.parentSpanId, query.spanContext().spanId);
-    assert.equal(bash.parentSpanId, query.spanContext().spanId);
-    assert.notEqual(agent.parentSpanId, llm.spanContext().spanId);
-    assert.notEqual(bash.parentSpanId, llm.spanContext().spanId);
+    assert.equal(agent.parentSpanContext?.spanId, query.spanContext().spanId);
+    assert.equal(bash.parentSpanContext?.spanId, query.spanContext().spanId);
+    assert.notEqual(agent.parentSpanContext?.spanId, llm.spanContext().spanId);
+    assert.notEqual(bash.parentSpanContext?.spanId, llm.spanContext().spanId);
+  });
+
+  it('writes each query to the integration provider set when it starts, not when wrapped', async () => {
+    const sdk = {
+      async *query(_params: QueryParams) {
+        yield { type: 'result', result: 'done', usage: { input_tokens: 1, output_tokens: 1 } };
+      },
+    };
+    const first = new InMemorySpanExporter();
+    const firstProvider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(first)],
+    });
+    const next = new InMemorySpanExporter();
+    const nextProvider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(next)],
+    });
+    setIntegrationProvider(firstProvider);
+    wireClaudeAgentSDKInstrumentation(sdk);
+    setIntegrationProvider(nextProvider);
+    try {
+      await exhaustQuery(sdk);
+      assert.equal(first.getFinishedSpans().length, 0);
+      assert.ok(next.getFinishedSpans().some((s) => s.name === 'ClaudeAgent.query'));
+    } finally {
+      setIntegrationProvider(undefined);
+      await firstProvider.shutdown();
+      await nextProvider.shutdown();
+    }
   });
 
   it('ends the query span when the wrapped query throws during iterator construction', async () => {
@@ -1084,7 +1130,7 @@ describe('Claude Agent SDK instrumentation', () => {
 
       it('holds no calls of finished subagents', async () => {
         let open = 0;
-        provider.addSpanProcessor({
+        await useProcessor({
           onStart: (span) => void (span.name === 'anthropic.messages.create' && open++),
           onEnd: (span) => void (span.name === 'anthropic.messages.create' && open--),
           forceFlush: async () => {},
@@ -1191,7 +1237,7 @@ describe('Claude Agent SDK instrumentation', () => {
       }
       // The call went on after agent b's message, so its tool belongs to it.
       const read = spans.find((s) => s.name === 'Read')!;
-      assert.equal(read.parentSpanId, llm(50)[0].spanContext().spanId);
+      assert.equal(read.parentSpanContext?.spanId, llm(50)[0].spanContext().spanId);
     });
 
     describe('usage the Agent SDK only reports per model', () => {

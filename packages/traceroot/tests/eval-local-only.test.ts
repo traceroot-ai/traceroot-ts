@@ -26,7 +26,7 @@ function spyExporter(): string[] {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const gp = trace.getTracerProvider() as any;
   const delegate = typeof gp.getDelegate === 'function' ? gp.getDelegate() : gp;
-  const registered = delegate._registeredSpanProcessors as unknown[];
+  const registered = delegate._activeSpanProcessor._spanProcessors as unknown[];
   const proc = registered.find((p) => p instanceof TraceRootSpanProcessor) as
     | TraceRootSpanProcessor
     | undefined;
@@ -467,7 +467,7 @@ describe('local: true export suppression at the exporter boundary', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const gp = trace.getTracerProvider() as any;
     const delegate = typeof gp.getDelegate === 'function' ? gp.getDelegate() : gp;
-    const proc = (delegate._registeredSpanProcessors as unknown[]).find(
+    const proc = (delegate._activeSpanProcessor._spanProcessors as unknown[]).find(
       (p) => p instanceof TraceRootSpanProcessor,
     ) as TraceRootSpanProcessor | undefined;
     assert.ok(proc, 'a TraceRootSpanProcessor should be registered after initialize()');
@@ -516,7 +516,7 @@ describe('local: true export suppression at the exporter boundary', () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const gp = trace.getTracerProvider() as any;
     const delegate = typeof gp.getDelegate === 'function' ? gp.getDelegate() : gp;
-    const proc = (delegate._registeredSpanProcessors as unknown[]).find(
+    const proc = (delegate._activeSpanProcessor._spanProcessors as unknown[]).find(
       (p) => p instanceof TraceRootSpanProcessor,
     ) as TraceRootSpanProcessor | undefined;
     assert.ok(proc, 'a TraceRootSpanProcessor should be registered after initialize()');

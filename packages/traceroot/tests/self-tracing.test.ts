@@ -30,13 +30,15 @@ function registerHarness(globalAttributes: Record<string, string | number | bool
   provider: NodeTracerProvider;
 } {
   const exporter = new InMemorySpanExporter();
-  const provider = new NodeTracerProvider({ idGenerator: new ContextIdGenerator() });
-  provider.addSpanProcessor(
-    new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), {
-      environment: 'prod',
-      globalAttributes,
-    }),
-  );
+  const provider = new NodeTracerProvider({
+    idGenerator: new ContextIdGenerator(),
+    spanProcessors: [
+      new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), {
+        environment: 'prod',
+        globalAttributes,
+      }),
+    ],
+  });
   provider.register();
   TraceRoot.initialize({
     disableBatch: true,
@@ -89,8 +91,8 @@ describe('self-tracing acceptance (worker scenario)', () => {
       const root = group.find((s) => s.name === 'detector-run');
       const child = group.find((s) => s.name === 'judge-llm');
       assert.ok(root && child);
-      assert.equal(root.parentSpanId, undefined);
-      assert.equal(child.parentSpanId, root.spanContext().spanId);
+      assert.equal(root.parentSpanContext?.spanId, undefined);
+      assert.equal(child.parentSpanContext?.spanId, root.spanContext().spanId);
     }
   });
 
@@ -106,8 +108,8 @@ describe('self-tracing acceptance (worker scenario)', () => {
     assert.ok(rootSpan && childSpan);
     assert.equal(rootSpan.spanContext().traceId, RUN_A);
     assert.equal(childSpan.spanContext().traceId, RUN_A);
-    assert.equal(rootSpan.parentSpanId, undefined);
-    assert.equal(childSpan.parentSpanId, rootSpan.spanContext().spanId);
+    assert.equal(rootSpan.parentSpanContext?.spanId, undefined);
+    assert.equal(childSpan.parentSpanContext?.spanId, rootSpan.spanContext().spanId);
     assert.equal(rootSpan.attributes['traceroot.source'], 'detector');
     assert.equal(childSpan.attributes['traceroot.source'], 'detector');
   });
@@ -141,7 +143,7 @@ describe('self-tracing acceptance (worker scenario)', () => {
     const step = exporter.getFinishedSpans().find((s) => s.name === 'step');
     assert.ok(step);
     assert.equal(step.spanContext().traceId, RUN_A);
-    assert.equal(step.parentSpanId, root.spanId);
+    assert.equal(step.parentSpanContext?.spanId, root.spanId);
   });
 
   it('children created inside a forced async-generator run inherit the id', async () => {
@@ -158,7 +160,7 @@ describe('self-tracing acceptance (worker scenario)', () => {
     const inner = spans.find((s) => s.name === 'inner');
     assert.ok(genRoot && inner);
     assert.equal(inner.spanContext().traceId, RUN_A);
-    assert.equal(inner.parentSpanId, genRoot.spanContext().spanId);
+    assert.equal(inner.parentSpanContext?.spanId, genRoot.spanContext().spanId);
   });
 
   it('a failing run still exports its forced root with ERROR status', async () => {
@@ -173,7 +175,7 @@ describe('self-tracing acceptance (worker scenario)', () => {
     assert.ok(s);
     assert.equal(s.spanContext().traceId, RUN_A);
     assert.equal(s.status.code, SpanStatusCode.ERROR);
-    assert.equal(s.parentSpanId, undefined);
+    assert.equal(s.parentSpanContext?.spanId, undefined);
   });
 
   it('an unforced root created after a forced one gets a random trace id (no leakage)', () => {
@@ -274,8 +276,7 @@ describe('forcing failure detection (foreign global provider)', () => {
     // A provider the APPLICATION registered first — default id generator, no
     // ContextIdGenerator — so traceroot's provider never becomes global and
     // forced ids cannot be applied.
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
     TraceRoot.initialize({
       disableBatch: true,
