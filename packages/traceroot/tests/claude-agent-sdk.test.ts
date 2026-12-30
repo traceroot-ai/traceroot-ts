@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { context, propagation, trace } from '@opentelemetry/api';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import type { SpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { wireClaudeAgentSDKInstrumentation } from '../src/claude-agent-sdk';
 import { setIntegrationProvider } from '../src/integration-tracer';
@@ -54,18 +55,35 @@ describe('Claude Agent SDK instrumentation', () => {
   let exporter: InMemorySpanExporter;
   let provider: NodeTracerProvider;
 
-  beforeEach(() => {
-    exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+  function registerProvider(...extraProcessors: SpanProcessor[]): void {
+    provider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(exporter), ...extraProcessors],
+    });
     provider.register();
-  });
+  }
 
-  afterEach(async () => {
+  async function unregisterProvider(): Promise<void> {
     await provider.shutdown();
-    exporter.reset();
     trace.disable();
     context.disable();
     propagation.disable();
+  }
+
+  // OpenTelemetry 2 takes span processors only when the provider is made.
+  async function useProcessor(processor: SpanProcessor): Promise<void> {
+    await unregisterProvider();
+    exporter = new InMemorySpanExporter();
+    registerProvider(processor);
+  }
+
+  beforeEach(() => {
+    exporter = new InMemorySpanExporter();
+    registerProvider();
+  });
+
+  afterEach(async () => {
+    await unregisterProvider();
+    exporter.reset();
   });
 
   it('emits a bare Claude Agent SDK tree with models and cache tokens', async () => {
@@ -1112,7 +1130,7 @@ describe('Claude Agent SDK instrumentation', () => {
 
       it('holds no calls of finished subagents', async () => {
         let open = 0;
-        provider.addSpanProcessor({
+        await useProcessor({
           onStart: (span) => void (span.name === 'anthropic.messages.create' && open++),
           onEnd: (span) => void (span.name === 'anthropic.messages.create' && open--),
           forceFlush: async () => {},
@@ -1219,7 +1237,7 @@ describe('Claude Agent SDK instrumentation', () => {
       }
       // The call went on after agent b's message, so its tool belongs to it.
       const read = spans.find((s) => s.name === 'Read')!;
-      assert.equal(read.parentSpanId, llm(50)[0].spanContext().spanId);
+      assert.equal(read.parentSpanContext?.spanId, llm(50)[0].spanContext().spanId);
     });
   });
 });
