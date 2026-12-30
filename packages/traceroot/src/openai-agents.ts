@@ -13,6 +13,7 @@ import {
   TOOL_NAME,
 } from './constants';
 import { getIntegrationTracer } from './integration-tracer';
+import { trySerialize } from './attributes';
 
 // Structural mirrors of the public read-surface of @openai/agents `Span` and `Trace`.
 // We can't use the SDK class types directly because they hold their state in
@@ -78,7 +79,9 @@ export function getSpanName(data: SpanData): string {
 }
 
 export function getSpanAttributes(data: SpanData): Record<string, string | number | boolean> {
-  const attrs: Record<string, string | number | boolean> = {
+  // Arbitrary data (custom span data, model input and output) goes through trySerialize, which never
+  // throws: a throw here would leave the span open. It is undefined when unserializable; dropped below.
+  const attrs: Record<string, string | number | boolean | undefined> = {
     [OI_SPAN_KIND]: SPAN_KIND[data.type],
   };
   switch (data.type) {
@@ -93,8 +96,8 @@ export function getSpanAttributes(data: SpanData): Record<string, string | numbe
       break;
     case 'generation':
       if (data.model) attrs[OI_LLM_MODEL_NAME] = data.model;
-      if (data.input != null) attrs[OI_INPUT_VALUE] = JSON.stringify(data.input);
-      if (data.output != null) attrs[OI_OUTPUT_VALUE] = JSON.stringify(data.output);
+      if (data.input != null) attrs[OI_INPUT_VALUE] = trySerialize(data.input);
+      if (data.output != null) attrs[OI_OUTPUT_VALUE] = trySerialize(data.output);
       if (data.usage?.input_tokens != null)
         attrs[OI_LLM_TOKEN_COUNT_PROMPT] = data.usage.input_tokens;
       if (data.usage?.output_tokens != null)
@@ -108,8 +111,8 @@ export function getSpanAttributes(data: SpanData): Record<string, string | numbe
       if (usage?.output_tokens != null) attrs[OI_LLM_TOKEN_COUNT_COMPLETION] = usage.output_tokens;
       if (data._input != null)
         attrs[OI_INPUT_VALUE] =
-          typeof data._input === 'string' ? data._input : JSON.stringify(data._input);
-      if (r?.output != null) attrs[OI_OUTPUT_VALUE] = JSON.stringify(r.output);
+          typeof data._input === 'string' ? data._input : trySerialize(data._input);
+      if (r?.output != null) attrs[OI_OUTPUT_VALUE] = trySerialize(r.output);
       break;
     }
     case 'handoff':
@@ -117,7 +120,7 @@ export function getSpanAttributes(data: SpanData): Record<string, string | numbe
       if (data.to_agent) attrs[SPAN_METADATA] = JSON.stringify({ to_agent: data.to_agent });
       break;
     case 'custom':
-      if (data.data) attrs[OI_INPUT_VALUE] = JSON.stringify(data.data);
+      if (data.data) attrs[OI_INPUT_VALUE] = trySerialize(data.data);
       break;
     case 'guardrail':
       attrs[SPAN_METADATA] = JSON.stringify({ triggered: data.triggered });
@@ -138,7 +141,10 @@ export function getSpanAttributes(data: SpanData): Record<string, string | numbe
       if (data.result) attrs[OI_OUTPUT_VALUE] = JSON.stringify(data.result);
       break;
   }
-  return attrs;
+  return Object.fromEntries(Object.entries(attrs).filter(([, v]) => v !== undefined)) as Record<
+    string,
+    string | number | boolean
+  >;
 }
 
 export class OpenAIAgentsProcessor {

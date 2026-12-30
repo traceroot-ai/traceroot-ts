@@ -11,6 +11,7 @@ import {
   TOOL_NAME,
 } from './constants';
 import { getIntegrationTracer } from './integration-tracer';
+import { trySerialize } from './attributes';
 
 type ClaudeAgentSDKMessage = {
   type?: string;
@@ -146,11 +147,7 @@ const CLAUDE_AGENT_ATTRIBUTES = {
 function tryStringify(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value === 'string') return value;
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return undefined;
-  }
+  return trySerialize(value);
 }
 
 function setJsonAttribute(span: OTelSpan, key: string, value: unknown): void {
