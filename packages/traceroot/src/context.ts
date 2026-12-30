@@ -25,7 +25,7 @@ export function updateCurrentSpan(attrs: {
   metadata?: Record<string, unknown>;
   /** Rename the span after creation. */
   name?: string;
-  /** LLM model name (e.g. 'gpt-4o', 'claude-3-opus'). */
+  /** LLM model name (e.g. 'gpt-4o', 'claude-opus-4-7'). */
   model?: string;
   /** LLM model parameters (e.g. { temperature: 0.7, max_tokens: 1024 }). */
   modelParameters?: Record<string, unknown>;
