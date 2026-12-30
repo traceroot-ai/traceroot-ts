@@ -48,6 +48,8 @@ const SPAN_KIND: Record<SpanData['type'], string> = {
   speech: 'LLM',
   speech_group: 'CHAIN',
   mcp_tools: 'TOOL',
+  task: 'CHAIN',
+  turn: 'CHAIN',
 };
 
 export function getSpanName(data: SpanData): string {
@@ -74,6 +76,10 @@ export function getSpanName(data: SpanData): string {
       return 'speech_group';
     case 'mcp_tools':
       return data.server ? `mcp_tools [${data.server}]` : 'mcp_tools';
+    case 'task':
+      return data.name;
+    case 'turn':
+      return `turn ${data.turn}`;
   }
 }
 
