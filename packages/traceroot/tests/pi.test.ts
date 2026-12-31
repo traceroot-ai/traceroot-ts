@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import { ROOT_CONTEXT, trace } from '@opentelemetry/api';
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import type { ReadableSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import {
@@ -33,8 +33,7 @@ import {
 // Shared by the dispose and steer/followUp describes below.
 function registerCapturingProvider(capture: CapturingExporter): void {
   trace.disable();
-  const provider = new NodeTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(capture));
+  const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(capture)] });
   provider.register();
 }
 
@@ -72,16 +71,17 @@ describe('pi spans and config boundary coverage', () => {
   // Direct unit coverage of pi.ts's LLM/tool span helpers and span-name truncation.
   function makeTracer() {
     const spans: ReadableSpan[] = [];
-    const provider = new NodeTracerProvider();
-    provider.addSpanProcessor(
-      new SimpleSpanProcessor({
-        export(batch, cb) {
-          spans.push(...batch);
-          cb({ code: 0 });
-        },
-        async shutdown() {},
-      }),
-    );
+    const provider = new NodeTracerProvider({
+      spanProcessors: [
+        new SimpleSpanProcessor({
+          export(batch, cb) {
+            spans.push(...batch);
+            cb({ code: 0 });
+          },
+          async shutdown() {},
+        }),
+      ],
+    });
     const tracer = provider.getTracer('pi-spans-unit');
     return { tracer, spans };
   }
@@ -540,7 +540,7 @@ describe('pi instrumentation', () => {
     );
     assert.equal(llmOut.tool_calls[0].function.name, 'bash');
     assert.equal(
-      llmSpan.parentSpanId,
+      llmSpan.parentSpanContext?.spanId,
       rootSpan.spanContext().spanId,
       'LLM span must be a child of the root span',
     );
@@ -550,7 +550,7 @@ describe('pi instrumentation', () => {
     assert.equal(attrs(toolSpan)['gen_ai.tool.name'], 'bash');
     assert.equal(attrs(toolSpan)['gen_ai.tool.call.id'], 't1');
     assert.equal(
-      toolSpan.parentSpanId,
+      toolSpan.parentSpanContext?.spanId,
       llmSpan.spanContext().spanId,
       'tool span must be a child of the LLM span that requested it, not a sibling under root',
     );
@@ -758,7 +758,7 @@ describe('pi instrumentation', () => {
         'promise, even with zero children, is not merely "unset")',
     );
     assert.equal(
-      rootSpan.parentSpanId,
+      rootSpan.parentSpanContext?.spanId,
       undefined,
       'the root itself has no parent (it is the trace root)',
     );
@@ -969,10 +969,10 @@ describe('pi integration', () => {
   function attachInMemoryExporterToGlobalProvider(): InMemorySpanExporter {
     const proxy = trace.getTracerProvider() as { getDelegate?: () => unknown };
     const delegate = (typeof proxy.getDelegate === 'function' ? proxy.getDelegate() : proxy) as {
-      addSpanProcessor(processor: SimpleSpanProcessor): void;
+      _activeSpanProcessor: { _spanProcessors: SpanProcessor[] };
     };
     const exporter = new InMemorySpanExporter();
-    delegate.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    delegate._activeSpanProcessor._spanProcessors.push(new SimpleSpanProcessor(exporter));
     return exporter;
   }
 
@@ -1049,7 +1049,7 @@ describe('pi integration', () => {
 
     assert.ok(llmSpan, 'the LLM child span must also route through traceroot provider');
     assert.equal(
-      llmSpan!.parentSpanId,
+      llmSpan!.parentSpanContext?.spanId,
       rootSpan!.spanContext().spanId,
       'the LLM span must nest under the AGENT root span',
     );
@@ -1270,7 +1270,7 @@ describe('pi steer / followUp', () => {
         'would never have been captured at all, proving prompt() was not required first',
     );
     assert.equal(
-      toolSpan!.parentSpanId,
+      toolSpan!.parentSpanContext?.spanId,
       undefined,
       "with no root open, the bypass run's tool span parents under ROOT_CONTEXT (a fresh, " +
         'standalone parentless mini-trace)',

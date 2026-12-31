@@ -11,6 +11,7 @@ import {
   OI_TRACE_SESSION_ID,
   TOOL_NAME,
 } from './constants';
+import { getIntegrationTracer } from './integration-tracer';
 
 type ClaudeAgentSDKMessage = {
   type?: string;
@@ -128,7 +129,7 @@ type QueryState = {
   pendingCallsByParent: Map<string, PendingCall>;
   querySpan: OTelSpan;
   // The last result's usage of the whole query.
-  queryTotals?: ClaudeModelUsage;
+  queryTotals?: UsageByModel;
   rawSubagentToolUseIdToToolUseId: Map<string, string>;
   // What the LLM spans have.
   recordedUsage: UsageByModel;
@@ -257,9 +258,15 @@ function getMessageModel(
   return message.message?.model ?? options?.model;
 }
 
+// [1m] asks for the long context window.
+function withoutContextWindow(model: string): string {
+  return model.replace(/\[1m\]$/, '');
+}
+
 // The model that answers can be named differently from the one that was asked for: with a provider
-// prefix, a date or a version on one side only. A gateway's own names stay whole.
-function baseModelName(model: string): string {
+// prefix, a date, a version or [1m] on one side only. A gateway's own names stay whole.
+function baseModelName(name: string): string {
+  const model = withoutContextWindow(name);
   if (!model.includes('claude-')) return model;
   return model
     .replace(/^.*?(?=claude-)/, '')
@@ -276,6 +283,19 @@ function addUsage(byModel: UsageByModel, model: string, usage: ClaudeUsage, sign
     entry.usage[key] = (entry.usage[key] ?? 0) + (typeof count === 'number' ? sign * count : NaN);
   }
   byModel.set(name, entry);
+}
+
+// Adds up the counts when a result arrives: the app gets the same object and can change it.
+function addModelUsage(byModel: UsageByModel, modelUsage: ClaudeModelUsage): UsageByModel {
+  for (const [model, total] of Object.entries(modelUsage)) {
+    addUsage(byModel, withoutContextWindow(model), {
+      input_tokens: total?.inputTokens,
+      output_tokens: total?.outputTokens,
+      cache_read_input_tokens: total?.cacheReadInputTokens,
+      cache_creation_input_tokens: total?.cacheCreationInputTokens,
+    });
+  }
+  return byModel;
 }
 
 // The totals of a resumed session can include its earlier queries. Undefined with options that can
@@ -749,15 +769,7 @@ function unattributedUsage(state: QueryState, pending?: UsageByModel): UsageByMo
   for (const recorded of [state.recordedUsage, pending ?? new Map()] as UsageByModel[]) {
     for (const { model, usage } of recorded.values()) addUsage(rest, model, usage, -1);
   }
-  for (const [model, total] of Object.entries(state.queryTotals)) {
-    // [1m] asks for the long context window. Messages don't have it.
-    addUsage(rest, model.replace(/\[1m\]$/, ''), {
-      input_tokens: total?.inputTokens,
-      output_tokens: total?.outputTokens,
-      cache_read_input_tokens: total?.cacheReadInputTokens,
-      cache_creation_input_tokens: total?.cacheCreationInputTokens,
-    });
-  }
+  for (const { model, usage } of state.queryTotals.values()) addUsage(rest, model, usage);
   // Totals below what the spans have don't cover the same calls, or name a model differently.
   const counts = [...rest.values()].flatMap(({ usage }) => Object.values(usage));
   return counts.every((count) => count >= 0) ? rest : undefined;
@@ -879,12 +891,12 @@ function processMessage(
   if (message.type === 'result') {
     const now = new Date();
     const sinceLastResult = message.model_usage_since_last_result;
-    const noTotalsYet = Object.keys(state.queryTotals ?? {}).length === 0;
+    const noTotalsYet = !state.queryTotals?.size;
     if (sinceLastResult && noTotalsYet && state.totalsUsable !== false) {
       // On the first result with usage of a new session, this is the same as the totals.
       state.totalsUsable = isDeepStrictEqual(sinceLastResult, message.modelUsage);
     }
-    state.queryTotals = message.modelUsage;
+    state.queryTotals = message.modelUsage && addModelUsage(new Map(), message.modelUsage);
     adjustPendingAssistantUsageFromResult(state, message);
     // Background subagents can go on after the result.
     notePendingCallsEnd(state, now);
@@ -935,11 +947,12 @@ function endInFlight(state: QueryState, status?: { code: SpanStatusCode; message
 function wrapQuery(
   original: NonNullable<ClaudeAgentSDKModule['query']>,
 ): NonNullable<ClaudeAgentSDKModule['query']> {
-  const tracer = trace.getTracer('@traceroot-ai/claude-agent-sdk');
-
   return function wrappedQuery(
     params: ClaudeAgentSDKQueryParams,
   ): AsyncIterable<ClaudeAgentSDKMessage> {
+    // Resolved per query, not when the module is wrapped: the module stays wrapped across
+    // shutdown() and a later initialize(), and the provider it was wrapped under is closed then.
+    const tracer = getIntegrationTracer('@traceroot-ai/claude-agent-sdk');
     const parentCtx = context.active();
 
     return {
