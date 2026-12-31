@@ -9,6 +9,7 @@ import {
   OpenAIAgentsProcessor,
   wireOpenAIAgentsProcessor,
 } from '../src/openai-agents';
+import { setIntegrationProvider } from '../src/integration-tracer';
 import type { SpanData } from '@openai/agents';
 
 describe('getSpanName()', () => {
@@ -178,8 +179,7 @@ describe('OpenAIAgentsProcessor', () => {
 
   beforeEach(() => {
     exporter = new InMemorySpanExporter();
-    provider = new NodeTracerProvider();
-    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
     provider.register();
     processor = new OpenAIAgentsProcessor();
   });
@@ -190,6 +190,33 @@ describe('OpenAIAgentsProcessor', () => {
     trace.disable();
     context.disable();
     propagation.disable();
+  });
+
+  it('writes to the integration provider set when a span starts, not when it was made', async () => {
+    const first = new InMemorySpanExporter();
+    const firstProvider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(first)],
+    });
+    const next = new InMemorySpanExporter();
+    const nextProvider = new NodeTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(next)],
+    });
+    setIntegrationProvider(firstProvider);
+    const made = new OpenAIAgentsProcessor();
+    setIntegrationProvider(nextProvider);
+    try {
+      await made.onTraceStart(mockTrace);
+      await made.onTraceEnd(mockTrace);
+      assert.equal(first.getFinishedSpans().length, 0);
+      assert.deepEqual(
+        next.getFinishedSpans().map((s) => s.name),
+        ['Test Workflow'],
+      );
+    } finally {
+      setIntegrationProvider(undefined);
+      await firstProvider.shutdown();
+      await nextProvider.shutdown();
+    }
   });
 
   it('onTraceStart/End creates a root CHAIN span with the trace name', async () => {
@@ -287,9 +314,9 @@ describe('OpenAIAgentsProcessor', () => {
     assert.ok(gen, 'generation span missing');
 
     // True 3-level nesting: gen → tool → agent → root
-    assert.equal(gen.parentSpanId, tool.spanContext().spanId);
-    assert.equal(tool.parentSpanId, agent.spanContext().spanId);
-    assert.equal(agent.parentSpanId, root.spanContext().spanId);
+    assert.equal(gen.parentSpanContext?.spanId, tool.spanContext().spanId);
+    assert.equal(tool.parentSpanContext?.spanId, agent.spanContext().spanId);
+    assert.equal(agent.parentSpanContext?.spanId, root.spanContext().spanId);
   });
 
   it('span with no parentId is parented to the trace root', async () => {
@@ -313,7 +340,7 @@ describe('OpenAIAgentsProcessor', () => {
     const step = exporter.getFinishedSpans().find((sp) => sp.name === 'step')!;
     assert.ok(root, 'root missing');
     assert.ok(step, 'step missing');
-    assert.equal(step.parentSpanId, root.spanContext().spanId);
+    assert.equal(step.parentSpanContext?.spanId, root.spanContext().spanId);
   });
 
   it('sets SpanStatusCode.ERROR when span has an error', async () => {

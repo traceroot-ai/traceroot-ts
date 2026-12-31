@@ -5,14 +5,17 @@ import {
   DiagConsoleLogger,
   DiagLogLevel,
   propagation,
+  ProxyTracerProvider,
+  ROOT_CONTEXT,
   trace,
 } from '@opentelemetry/api';
+import { isTracingSuppressed, suppressTracing } from '@opentelemetry/core';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
-import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { AlwaysOnSampler, NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import {
   OpenInferenceBatchSpanProcessor,
   OpenInferenceSimpleSpanProcessor,
-} from '@arizeai/openinference-vercel';
+} from './vendor/openinference-vercel';
 import { InitializeOptions, Redact } from './types';
 import {
   RedactingSpanExporter,
@@ -21,7 +24,8 @@ import {
   TraceRootSpanProcessor,
   _resetProcessorState,
 } from './processor';
-import { wireInstrumentations } from './instrumentation';
+import { wireInstrumentations, type WiredIntegrations } from './instrumentation';
+import { setIntegrationProvider } from './integration-tracer';
 import { DEFAULT_FLUSH_AT, DEFAULT_FLUSH_INTERVAL_SEC, DEFAULT_TIMEOUT_SEC } from './constants';
 import { _resetObserveState } from './observe';
 import {
@@ -32,15 +36,22 @@ import {
   _resetGitContextCache,
 } from './git_context';
 import { ContextIdGenerator, _resetTraceIdState, _setInternalMode } from './trace-id';
+import { createExportAgent, NetworkRetryExporter } from './network-retry';
+import { warnAboutNewerApi } from './api-version-check';
 import { assertValidProjectId, _resetProjectIdState } from './project-id';
+import { collector as usageCollector } from './eval/usage';
 
 const DEFAULT_BASE_URL = 'https://app.traceroot.ai';
 
 let _isInitialized = false;
+// Set by initialize({ enabled: false }), so a traced call does not start the SDK after it.
+let _autoInitDisabled = false;
 let _tracingActive = false;
 let _provider: NodeTracerProvider | undefined;
 // Flushed after the provider: the batch processor's flush does not wait for an export in flight.
 let _redactingExporter: RedactingSpanExporter | undefined;
+let _retryExporter: NetworkRetryExporter | undefined;
+let _disableBatch = false;
 // Resolved on initialize() so the offline-eval module can reach the same credentials
 // (parity with the Python client that eval's _resolve_credentials reads).
 let _apiKey: string | undefined;
@@ -54,6 +65,75 @@ let _baseUrl: string | undefined;
 let _gitRepo: string | undefined;
 let _gitRef: string | undefined;
 let _exportTarget: ExportTarget | undefined;
+// LLM integrations wired against _provider; an eval run reads usage only through one.
+let _exportIntegrations: WiredIntegrations | undefined;
+// Set by the local eval runner before it imports eval modules: a disabled initialize() then builds
+// _captureProvider, which exports nothing and whose only processor records LLM usage. It is
+// registered when a run starts.
+let _usageCaptureArmed = false;
+let _captureProvider: NodeTracerProvider | undefined;
+let _captureIntegrations: WiredIntegrations | undefined;
+
+/** The provider the global OpenTelemetry API delegates to (the registered one, or a proxy). */
+function globalTracerDelegate(): unknown {
+  const globalProvider = trace.getTracerProvider();
+  return 'getDelegate' in globalProvider &&
+    typeof (globalProvider as { getDelegate: () => unknown }).getDelegate === 'function'
+    ? (globalProvider as { getDelegate: () => unknown }).getDelegate()
+    : globalProvider;
+}
+
+// What a proxy delegates to while no provider is registered.
+const NO_PROVIDER = new ProxyTracerProvider().getDelegate();
+
+/** Whether a context manager is registered. Without one, suppressing tracing has no effect. */
+function contextManagerRegistered(): boolean {
+  return context.with(suppressTracing(ROOT_CONTEXT), () => isTracingSuppressed(context.active()));
+}
+
+/**
+ * Local eval runs only. Wires the integrations initialize() was asked for, as a reported run would,
+ * to a provider with no exporter whose single processor is the usage collector. Nothing it records
+ * leaves the process. An app that already has an OpenTelemetry of its own gets none wired, since
+ * its run records no usage (see {@link registerUsageCapture}). Any failure leaves the run as it was
+ * before capture existed: no provider, no integrations, usage not recorded.
+ */
+function prepareUsageCapture(options: InitializeOptions): void {
+  if (_captureProvider !== undefined) return;
+  // It counts every call whatever the environment says about sampling, and a long conversation can't
+  // push a call's token counts off its span.
+  const provider = new NodeTracerProvider({
+    sampler: new AlwaysOnSampler(),
+    spanLimits: { attributeCountLimit: Infinity },
+    spanProcessors: [usageCollector],
+  });
+  _captureProvider = provider;
+  if (globalTracerDelegate() !== NO_PROVIDER || contextManagerRegistered()) return;
+  setIntegrationProvider(provider);
+  try {
+    _captureIntegrations = wireInstrumentations(options.instrumentModules, provider);
+  } catch (err) {
+    setIntegrationProvider(undefined);
+    _captureProvider = undefined;
+    void provider.shutdown().catch(() => {});
+    console.warn(
+      `[traceroot] LLM usage is not recorded for this local run: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/**
+ * As a local run starts, registers the capture provider globally, unless the app registered a
+ * context manager. This waits for the run because an app can do that after TraceRoot.initialize().
+ * Recording lifts the tracing suppression a local run sets, and with a context manager that
+ * suppression reaches the app's own providers too, so lifting it would let them export the run's
+ * LLM calls, prompts included. That app's run stays suppressed and records no usage. So does the
+ * run of an app that registered only a provider: it keeps the global slot, and the context manager
+ * registered here makes the suppression reach it.
+ */
+function registerUsageCapture(): void {
+  if (_captureProvider !== undefined && !contextManagerRegistered()) _captureProvider.register();
+}
 
 export interface ExportTarget {
   url: string;
@@ -174,9 +254,18 @@ export class TraceRoot {
 
   static initialize(options: InitializeOptions = {}): void {
     const enabled = options.enabled ?? process.env['TRACEROOT_ENABLED'] !== 'false';
+    // Only the option counts: TRACEROOT_ENABLED is read again on every automatic start.
+    _autoInitDisabled = !(options.enabled ?? true);
     // Kept even with tracing disabled: eval uploads can still run on ambient credentials.
     if (!_isInitialized) _redact = options.redact;
     if (!enabled) {
+      if (_isInitialized && _autoInitDisabled) {
+        console.warn(
+          '[traceroot] initialize({ enabled: false }) called after tracing started. Tracing stays on until shutdown().',
+        );
+      }
+      // An explicit `enabled: false` opts out, as it would leave a reported run uninstrumented.
+      if (_usageCaptureArmed && options.enabled !== false) prepareUsageCapture(options);
       return;
     }
 
@@ -226,17 +315,20 @@ export class TraceRoot {
     };
     const target = resolveExportTarget(baseUrl, apiKey, sdkHeaders, options.internalExport);
 
+    _disableBatch = options.disableBatch ?? false;
     const otlpExporter = new OTLPTraceExporter({
+      httpAgentOptions: createExportAgent,
       url: target.url,
       headers: target.headers,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       compression: 'gzip' as any,
     });
+    const retryExporter = new NetworkRetryExporter(otlpExporter);
     const redactingExporter =
       options.redact !== undefined
-        ? new RedactingSpanExporter(otlpExporter, options.redact)
+        ? new RedactingSpanExporter(retryExporter, options.redact)
         : undefined;
-    const exporter = redactingExporter ?? otlpExporter;
+    const exporter = redactingExporter ?? retryExporter;
 
     const environment = options.environment ?? process.env['TRACEROOT_ENVIRONMENT'];
 
@@ -313,20 +405,26 @@ export class TraceRoot {
           },
         });
 
-    _provider = new NodeTracerProvider(
-      target.internal ? { idGenerator: new ContextIdGenerator() } : {},
-    );
+    _provider = new NodeTracerProvider({
+      ...(target.internal ? { idGenerator: new ContextIdGenerator() } : {}),
+      spanProcessors: [
+        new TraceRootSpanProcessor(innerProcessor, {
+          environment,
+          gitRepo,
+          gitRef,
+          globalAttributes: options.globalAttributes,
+          dropSpansWithoutProjectId: shouldDropUnattributed(
+            target.internal,
+            options.internalExport,
+          ),
+          exportSpan: options.exportSpan,
+        }),
+        // Capture usage after the Vercel processor adds OpenInference attributes.
+        usageCollector,
+      ],
+    });
     _redactingExporter = redactingExporter;
-    _provider.addSpanProcessor(
-      new TraceRootSpanProcessor(innerProcessor, {
-        environment,
-        gitRepo,
-        gitRef,
-        globalAttributes: options.globalAttributes,
-        dropSpansWithoutProjectId: shouldDropUnattributed(target.internal, options.internalExport),
-        exportSpan: options.exportSpan,
-      }),
-    );
+    _retryExporter = retryExporter;
     _provider.register();
 
     // register() calls trace.setGlobalTracerProvider() internally, which is a no-op
@@ -334,13 +432,8 @@ export class TraceRoot {
     // already registered. Detect that by checking whether our provider actually became
     // the global delegate: if not, spans flow through the other provider and trace-id
     // forcing silently does nothing. Surface it loudly and record it for isTracingActive().
-    const globalProvider = trace.getTracerProvider();
-    const delegate =
-      'getDelegate' in globalProvider &&
-      typeof (globalProvider as { getDelegate: () => unknown }).getDelegate === 'function'
-        ? (globalProvider as { getDelegate: () => unknown }).getDelegate()
-        : globalProvider;
-    _tracingActive = delegate === _provider;
+    _tracingActive = globalTracerDelegate() === _provider;
+    if (_tracingActive) warnAboutNewerApi();
     if (!_tracingActive) {
       console.error(
         '[traceroot] tracer-provider registration was rejected: another OpenTelemetry ' +
@@ -357,7 +450,7 @@ export class TraceRoot {
     // leaving flush()/shutdown() operating on a provider that never received spans
     // (silent data loss).
     try {
-      wireInstrumentations(options.instrumentModules);
+      _exportIntegrations = wireInstrumentations(options.instrumentModules);
     } catch (err) {
       trace.disable();
       context.disable();
@@ -365,7 +458,9 @@ export class TraceRoot {
       void _provider.shutdown().catch(() => {});
       _provider = undefined;
       _redactingExporter = undefined;
+      _retryExporter = undefined;
       _tracingActive = false;
+      _exportIntegrations = undefined;
       throw err;
     }
 
@@ -380,6 +475,18 @@ export class TraceRoot {
     });
   }
 
+  /** @internal Whether an explicit opt-out applies to new spans. A running SDK stays active until shutdown. */
+  static _isTurnedOff(): boolean {
+    return _autoInitDisabled && !_isInitialized;
+  }
+
+  /** @internal Start the SDK for a traced call, unless the caller turned tracing off with
+   *  initialize({ enabled: false }). Every automatic start goes through here, and keeps the
+   *  caller's redact: without it, spans and eval results would leave unredacted. */
+  static _autoInitialize(): void {
+    if (!_isInitialized && !_autoInitDisabled) TraceRoot.initialize({ redact: _redact });
+  }
+
   /**
    * Flush buffered spans to the exporter. In batched mode (the default) this rejects
    * if an in-flight export failed (e.g. the ingest route returned an error status) —
@@ -388,16 +495,37 @@ export class TraceRoot {
    * the OTel global error handler instead, and flush() resolves.
    */
   static async flush(): Promise<void> {
-    try {
-      await _provider?.forceFlush();
-    } finally {
-      await _redactingExporter?.forceFlush();
-    }
+    const flush = async (): Promise<void> => {
+      try {
+        await _provider?.forceFlush();
+      } catch (err) {
+        // The simple processor has already sent the failure to the global error handler.
+        if (!_disableBatch) throw err;
+      } finally {
+        await _redactingExporter?.forceFlush();
+      }
+    };
+    await (_retryExporter ? _retryExporter.withoutRetries(flush) : flush());
   }
 
   static async shutdown(): Promise<void> {
+    // Before startup, any global OTel registrations belong to the application.
+    if (!_provider && !_captureProvider) return;
+    // The capture provider is always released. Only the tracer slot decides whether the global
+    // APIs are released: they are while one of TraceRoot's providers is the global tracer
+    // delegate. While another provider holds that slot, all three stay, and the context manager
+    // and propagator left behind can be the ones TraceRoot's own registration set.
+    const delegate = globalTracerDelegate();
+    const ownsGlobals = [_provider, _captureProvider].some(
+      (p) => p !== undefined && p === delegate,
+    );
     try {
-      await _provider?.shutdown();
+      try {
+        const shutdown = async (): Promise<void> => _provider?.shutdown();
+        await (_retryExporter ? _retryExporter.withoutRetries(shutdown) : shutdown());
+      } finally {
+        await _captureProvider?.shutdown();
+      }
     } finally {
       // Reset even when shutdown() rejects (e.g. a flush failure) — otherwise
       // the SDK is left claiming to be initialized with internal mode still on.
@@ -405,15 +533,22 @@ export class TraceRoot {
       _tracingActive = false;
       _provider = undefined;
       _redactingExporter = undefined;
+      _retryExporter = undefined;
       _exportTarget = undefined;
+      _exportIntegrations = undefined;
+      _captureProvider = undefined;
+      _captureIntegrations = undefined;
+      setIntegrationProvider(undefined);
       _setInternalMode(false);
       _resetObserveState();
 
       // Release the global tracer/context/propagation registration so a later
       // initialize() re-registers cleanly instead of losing to this dead provider.
-      trace.disable();
-      context.disable();
-      propagation.disable();
+      if (ownsGlobals) {
+        trace.disable();
+        context.disable();
+        propagation.disable();
+      }
     }
   }
 
@@ -428,16 +563,64 @@ export class TraceRoot {
     _baseUrl = undefined;
     _isInitialized = false;
   }
+
+  /** @internal Called by the local eval runner before it imports eval modules, so their
+   *  initialize() call records LLM usage in-process instead of returning disabled. */
+  static _armUsageCapture(): void {
+    _usageCaptureArmed = true;
+  }
+
+  /** @internal Called as an evaluation run starts. Returns {@link _usageCapturable}. */
+  static _startUsageCapture(local: boolean): boolean {
+    if (local) registerUsageCapture();
+    return TraceRoot._usageCapturable(local);
+  }
+
+  /**
+   * @internal Whether an evaluation run should record its cases' LLM calls: the provider its spans
+   * reach carries the usage collector, at least one integration was wired against it, and none
+   * of their libraries sends its calls elsewhere because the app had instrumented it first.
+   * `local` selects the local capture provider, else the exporting one.
+   */
+  static _usageCapturable(local: boolean): boolean {
+    const provider = local ? _captureProvider : _provider;
+    const integrations = local ? _captureIntegrations : _exportIntegrations;
+    return (
+      provider !== undefined &&
+      integrations !== undefined &&
+      integrations.count > 0 &&
+      !integrations.missesCalls(provider) &&
+      globalTracerDelegate() === provider
+    );
+  }
+
+  /**
+   * @internal Whether the recorded usage can be reported: recordable, and an LLM integration has
+   * actually patched a module. Until then every client call is invisible, so usage is "not
+   * captured", never 0. Checked as each case's usage is taken, since an auto-wired hook can patch
+   * lazily, after initialize().
+   */
+  static _usageCaptured(local: boolean): boolean {
+    const integrations = local ? _captureIntegrations : _exportIntegrations;
+    return TraceRoot._usageCapturable(local) && integrations!.patched();
+  }
 }
 
 /** @internal */
 export function _resetForTesting(): void {
   _isInitialized = false;
+  _autoInitDisabled = false;
   _redact = undefined;
   _tracingActive = false;
   _provider = undefined;
   _redactingExporter = undefined;
+  _retryExporter = undefined;
   _exportTarget = undefined;
+  _exportIntegrations = undefined;
+  _usageCaptureArmed = false;
+  _captureProvider = undefined;
+  _captureIntegrations = undefined;
+  setIntegrationProvider(undefined);
   _setInternalMode(false);
   _resetTraceIdState();
   _resetProjectIdState();

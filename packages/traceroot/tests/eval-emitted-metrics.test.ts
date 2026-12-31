@@ -16,8 +16,9 @@ let provider: NodeTracerProvider;
 beforeEach(() => {
   // Route eval spans to an in-memory exporter so they never reach the network (a set API key would
   // otherwise auto-init the OTLP exporter and reject asynchronously against the mock host).
-  provider = new NodeTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(new InMemorySpanExporter()));
+  provider = new NodeTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(new InMemorySpanExporter())],
+  });
   provider.register();
 });
 afterEach(async () => {
