@@ -183,8 +183,7 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
   }
   const tracer = _getSdkTracer();
   if (!tracer) {
-    yield* fn(...args);
-    return;
+    return yield* fn(...args);
   }
   const forcedId = options.traceId;
   const attachedProjectId =
@@ -210,8 +209,7 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
         '[traceroot] observe() called but TraceRoot.initialize() was not called. Spans will not be recorded.',
       );
     }
-    yield* fn(...args);
-    return;
+    return yield* fn(...args);
   }
 
   applyCommonAttributes(span, options, args);
@@ -229,16 +227,23 @@ async function* _observeAsyncGenerator<A extends unknown[], T>(
 
   const collected: T[] = [];
   try {
+    // Pass next(value) in and the return value out, as yield* would.
+    let sent: unknown;
+    let returned: unknown;
     while (true) {
-      const { value, done } = await context.with(spanCtx, () => innerGen.next());
-      if (done) break;
+      const { value, done } = await context.with(spanCtx, () => innerGen.next(sent));
+      if (done) {
+        returned = value;
+        break;
+      }
       collected.push(value as T);
-      yield value as T;
+      sent = yield value as T;
     }
     if (options.captureOutput !== false && collected.length > 0) {
       const serialized = trySerialize(collected);
       if (serialized !== undefined) span.setAttribute(OUTPUT_VALUE, serialized);
     }
+    return returned;
   } catch (err) {
     span.recordException(err instanceof Error ? err : new Error(String(err)));
     span.setStatus({ code: SpanStatusCode.ERROR });
