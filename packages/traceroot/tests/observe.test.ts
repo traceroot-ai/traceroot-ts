@@ -263,6 +263,40 @@ describe('observe()', () => {
     );
   });
 
+  it('async generator — passes next(value) in and the return value out', async () => {
+    async function* conversation(): AsyncGenerator<string, string, string> {
+      const reply = yield 'question';
+      return `answered: ${reply}`;
+    }
+
+    const gen = observe({ name: 'conversation' }, conversation) as AsyncGenerator<
+      string,
+      string,
+      string
+    >;
+
+    assert.deepStrictEqual(await gen.next(), { value: 'question', done: false });
+    assert.deepStrictEqual(await gen.next('yes'), { value: 'answered: yes', done: true });
+
+    const [span] = exporter.getFinishedSpans();
+    assert.equal(span.attributes[OUTPUT_VALUE_ATTR], JSON.stringify(['question']));
+  });
+
+  it('async generator — keeps the return value when tracing is off', async () => {
+    await provider.shutdown();
+    _resetForTesting(); // no provider registered, so observe() does not record
+
+    async function* stream(): AsyncGenerator<string, string> {
+      yield 'item';
+      return 'total';
+    }
+
+    const gen = observe({ name: 'x' }, stream) as AsyncGenerator<string, string>;
+
+    assert.deepStrictEqual(await gen.next(), { value: 'item', done: false });
+    assert.deepStrictEqual(await gen.next(), { value: 'total', done: true });
+  });
+
   // ── Async generator context propagation ──────────────────────────────────────
 
   it('async generator — updateCurrentSpan() inside body updates the generator span, not the parent', async () => {
