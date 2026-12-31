@@ -26,14 +26,16 @@ function registerHarness(opts: { dropSpansWithoutProjectId?: boolean } = {}): {
   provider: NodeTracerProvider;
 } {
   const exporter = new InMemorySpanExporter();
-  const provider = new NodeTracerProvider({ idGenerator: new ContextIdGenerator() });
-  provider.addSpanProcessor(
-    new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), {
-      environment: 'prod',
-      globalAttributes: { 'traceroot.source': 'detector' },
-      ...opts,
-    }),
-  );
+  const provider = new NodeTracerProvider({
+    idGenerator: new ContextIdGenerator(),
+    spanProcessors: [
+      new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), {
+        environment: 'prod',
+        globalAttributes: { 'traceroot.source': 'detector' },
+        ...opts,
+      }),
+    ],
+  });
   provider.register();
   _setInternalMode(true);
   return { exporter, provider };
@@ -189,8 +191,10 @@ describe('observe() projectId gating and validation', () => {
   it('public mode: warns once, exports the span without the attribute', async () => {
     // Harness WITHOUT internal mode: register the pipeline, never flip the flag.
     const exporter = new InMemorySpanExporter();
-    const provider = new NodeTracerProvider({ idGenerator: new ContextIdGenerator() });
-    provider.addSpanProcessor(new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), {}));
+    const provider = new NodeTracerProvider({
+      idGenerator: new ContextIdGenerator(),
+      spanProcessors: [new TraceRootSpanProcessor(new SimpleSpanProcessor(exporter), {})],
+    });
     provider.register();
     const { mock } = await import('node:test');
     const warn = mock.method(console, 'warn', () => {});
@@ -251,7 +255,7 @@ describe('startSpan() multi-project attribution (adapter shape)', () => {
     assert.equal(rootSpan.attributes[PROJECT_ID_ATTR], 'proj-1');
     assert.equal(childSpan.attributes[PROJECT_ID_ATTR], 'proj-1');
     assert.equal(rootSpan.spanContext().traceId, RUN_A);
-    assert.equal(rootSpan.parentSpanId, undefined);
+    assert.equal(rootSpan.parentSpanContext?.spanId, undefined);
   });
 
   it('child started from a root handle AFTER the root has ended still inherits the project', () => {

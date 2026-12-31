@@ -19,10 +19,11 @@ import type { BaseExporterConfig } from '@mastra/observability';
 import { SpanKind, SpanStatusCode, TraceFlags } from '@opentelemetry/api';
 import type { Attributes, HrTime, Link, SpanContext, SpanStatus } from '@opentelemetry/api';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
-import { Resource } from '@opentelemetry/resources';
+import { resourceFromAttributes, type Resource } from '@opentelemetry/resources';
 import { BatchSpanProcessor, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import type { ReadableSpan, SpanExporter, TimedEvent } from '@opentelemetry/sdk-trace-base';
-import type { InstrumentationLibrary } from '@opentelemetry/core';
+import type { InstrumentationScope } from '@opentelemetry/core';
+import { createExportAgent, NetworkRetryExporter } from './network-retry';
 import {
   ATTR_SERVICE_NAME,
   ATTR_SERVICE_VERSION,
@@ -88,9 +89,6 @@ const STALE_TRACE_TTL_MS = 5 * 60 * 1000;
 // walk for the common case where everything is closing normally.
 const SWEEP_THRESHOLD = 64;
 
-// Alias so we can swap between SDK versions easily
-type InstrumentationScope = InstrumentationLibrary;
-
 export interface TraceRootExporterConfig extends BaseExporterConfig {
   /**
    * traceroot API key. Defaults to `process.env.TRACEROOT_API_KEY`.
@@ -149,6 +147,7 @@ export class TraceRootExporter extends BaseExporter {
   private scope?: InstrumentationScope;
   private processor?: BatchSpanProcessor | SimpleSpanProcessor;
   private otlpExporter?: SpanExporter;
+  private retryExporter?: NetworkRetryExporter;
   private isSetup = false;
 
   constructor(config: TraceRootExporterConfig = {}) {
@@ -186,7 +185,7 @@ export class TraceRootExporter extends BaseExporter {
   init(options: InitExporterOptions): void {
     const serviceName = options.config?.serviceName || 'mastra-service';
 
-    this.resource = new Resource({
+    this.resource = resourceFromAttributes({
       [ATTR_SERVICE_NAME]: serviceName,
       [ATTR_SERVICE_VERSION]: 'unknown',
       [ATTR_TELEMETRY_SDK_NAME]: SDK_NAME,
@@ -265,7 +264,7 @@ export class TraceRootExporter extends BaseExporter {
       this.processor.onEnd(otelSpan);
 
       if (this.resolvedConfig.realtime) {
-        await this.processor.forceFlush();
+        await this.withoutRetries(async () => this.processor?.forceFlush());
       }
     } catch (error) {
       console.error('[TraceRootExporter] Failed to export span', {
@@ -303,7 +302,7 @@ export class TraceRootExporter extends BaseExporter {
 
   private getResource(): Resource {
     if (!this.resource) {
-      this.resource = new Resource({
+      this.resource = resourceFromAttributes({
         [ATTR_SERVICE_NAME]: 'mastra-service',
         [ATTR_SERVICE_VERSION]: 'unknown',
         [ATTR_TELEMETRY_SDK_NAME]: SDK_NAME,
@@ -344,7 +343,14 @@ export class TraceRootExporter extends BaseExporter {
       isRemote: false,
     };
 
-    const parentSpanId = span.parentSpanId ? normalizeHex(span.parentSpanId, 16) : undefined;
+    const parentSpanContext: SpanContext | undefined = span.parentSpanId
+      ? {
+          traceId,
+          spanId: normalizeHex(span.parentSpanId, 16),
+          traceFlags: TraceFlags.SAMPLED,
+          isRemote: false,
+        }
+      : undefined;
 
     const links: Link[] = [];
 
@@ -352,7 +358,7 @@ export class TraceRootExporter extends BaseExporter {
       name: span.name,
       kind: getOtelSpanKind(span.type),
       spanContext: () => spanContext,
-      parentSpanId,
+      parentSpanContext,
       startTime,
       endTime,
       status,
@@ -362,7 +368,7 @@ export class TraceRootExporter extends BaseExporter {
       duration,
       ended: true,
       resource,
-      instrumentationLibrary: instrumentationScope,
+      instrumentationScope,
       droppedAttributesCount: 0,
       droppedEventsCount: 0,
       droppedLinksCount: 0,
@@ -384,15 +390,19 @@ export class TraceRootExporter extends BaseExporter {
   private async setupIfNeeded(): Promise<void> {
     if (this.isSetup || !this.resolvedConfig) return;
 
-    this.otlpExporter =
-      this.resolvedConfig._spanExporter ??
-      new OTLPTraceExporter({
-        url: this.resolvedConfig.endpoint,
-        headers: this.resolvedConfig.headers,
-        timeoutMillis: this.resolvedConfig.timeoutMillis,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        compression: 'gzip' as any,
-      });
+    if (!this.resolvedConfig._spanExporter) {
+      this.retryExporter = new NetworkRetryExporter(
+        new OTLPTraceExporter({
+          url: this.resolvedConfig.endpoint,
+          headers: this.resolvedConfig.headers,
+          timeoutMillis: this.resolvedConfig.timeoutMillis,
+          httpAgentOptions: createExportAgent,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          compression: 'gzip' as any,
+        }),
+      );
+    }
+    this.otlpExporter = (this.resolvedConfig._spanExporter ?? this.retryExporter) as SpanExporter;
 
     this.processor = this.resolvedConfig.disableBatch
       ? new SimpleSpanProcessor(this.otlpExporter)
@@ -404,10 +414,14 @@ export class TraceRootExporter extends BaseExporter {
     this.isSetup = true;
   }
 
+  private withoutRetries(work: () => Promise<void>): Promise<void> {
+    return this.retryExporter ? this.retryExporter.withoutRetries(work) : work();
+  }
+
   async flush(): Promise<void> {
     if (this.isDisabled || !this.processor) return;
     try {
-      await this.processor.forceFlush();
+      await this.withoutRetries(async () => this.processor?.forceFlush());
     } catch (error) {
       console.error('[TraceRootExporter] Error flushing spans', { error });
     }
@@ -415,7 +429,7 @@ export class TraceRootExporter extends BaseExporter {
 
   async shutdown(): Promise<void> {
     try {
-      await this.processor?.shutdown();
+      await this.withoutRetries(async () => this.processor?.shutdown());
     } finally {
       this.traceMap.clear();
       this._namePathBySpanId.clear();
