@@ -1852,7 +1852,7 @@ describe('Claude Agent SDK instrumentation', () => {
 
       const denied = spans.find((s) => s.attributes['gen_ai.tool.call.id'] === 'denied')!;
       const subagent = spans.find((s) => s.name === 'Subagent')!;
-      assert.equal(denied.parentSpanId, subagent.spanContext().spanId);
+      assert.equal(denied.parentSpanContext?.spanId, subagent.spanContext().spanId);
       assert.deepEqual(tools(spans)[0], ['denied', 2, 'No.', 'No.']);
       assert.ok(spanEndMs(denied) <= spanEndMs(subagent));
     });
@@ -1868,7 +1868,7 @@ describe('Claude Agent SDK instrumentation', () => {
 
       const agent = spans.find((s) => s.attributes['gen_ai.tool.call.id'] === 'agent')!;
       const subagent = spans.find((s) => s.name === 'Subagent')!;
-      assert.equal(subagent.parentSpanId, agent.spanContext().spanId);
+      assert.equal(subagent.parentSpanContext?.spanId, agent.spanContext().spanId);
     });
 
     it('keeps what the hooks recorded for calls that ran', async () => {
