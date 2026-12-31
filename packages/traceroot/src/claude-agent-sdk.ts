@@ -133,8 +133,9 @@ type QueryState = {
   rawSubagentToolUseIdToToolUseId: Map<string, string>;
   // What the LLM spans have.
   recordedUsage: UsageByModel;
-  // What each result says was used since the one before. Undefined if one of them doesn't say it.
-  reportedUsage?: ClaudeModelUsage[];
+  // What all results together say was used since the one before. Undefined if one of them doesn't
+  // say it.
+  reportedUsage?: UsageByModel;
   // Whether the session started with this query, so that the totals are this query's alone.
   startedSession: boolean;
   subagents: Map<string, SubagentState>;
@@ -770,16 +771,13 @@ function adjustPendingAssistantUsageFromResult(
 // What the query used beyond the recorded usage. Undefined if that can't be told.
 function unattributedUsage(state: QueryState, pending?: UsageByModel): UsageByModel | undefined {
   const { queryTotals, reportedUsage, startedSession } = state;
-  const reported = reportedUsage?.map((usage) => addModelUsage(new Map(), usage));
-  const used = reported ?? (startedSession && queryTotals ? [queryTotals] : []);
-  if (state.hasUncountedCall || !used.length) return undefined;
+  const used = reportedUsage ?? (startedSession ? queryTotals : undefined);
+  if (state.hasUncountedCall || !used) return undefined;
   const rest: UsageByModel = new Map();
   for (const recorded of [state.recordedUsage, pending ?? new Map()] as UsageByModel[]) {
     for (const { model, usage } of recorded.values()) addUsage(rest, model, usage, -1);
   }
-  for (const byModel of used) {
-    for (const { model, usage } of byModel.values()) addUsage(rest, model, usage);
-  }
+  for (const { model, usage } of used.values()) addUsage(rest, model, usage);
   // Totals below what the spans have don't cover the same calls, or name a model differently.
   const counts = [...rest.values()].flatMap(({ usage }) => Object.values(usage));
   return counts.every((count) => count >= 0) ? rest : undefined;
@@ -905,8 +903,10 @@ function processMessage(
       // The totals have more than the first usage of the query: other code resumed the session.
       state.startedSession = false;
     }
-    if (sinceLastResult) state.reportedUsage?.push(sinceLastResult);
-    else state.reportedUsage = undefined;
+    state.reportedUsage =
+      state.reportedUsage && sinceLastResult
+        ? addModelUsage(state.reportedUsage, sinceLastResult)
+        : undefined;
     state.queryTotals = message.modelUsage && addModelUsage(new Map(), message.modelUsage);
     adjustPendingAssistantUsageFromResult(state, message);
     // Background subagents can go on after the result.
@@ -992,7 +992,7 @@ function wrapQuery(
           querySpan,
           rawSubagentToolUseIdToToolUseId: new Map(),
           recordedUsage: new Map(),
-          reportedUsage: [],
+          reportedUsage: new Map(),
           startedSession: startsNewSession(params.options),
           subagents: new Map(),
           toolUseToParent: new Map(),

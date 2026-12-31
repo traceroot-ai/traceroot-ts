@@ -1581,6 +1581,22 @@ describe('Claude Agent SDK instrumentation', () => {
         assert.deepEqual(unattributed(spans), [[NAME, HAIKU, 55_051, 50_000, 5_000, 600]]);
       });
 
+      it('keeps the usage a result reported when the app changes that result', async () => {
+        const last = structuredClone(since(withEarlierUsage, ownUsage));
+        const sdk = {
+          async *query(_params: QueryParams) {
+            yield* [...withSubagent, last];
+          },
+        };
+        wireClaudeAgentSDKInstrumentation(sdk);
+        const options = { model: OPUS, resume: 'session-1' };
+        for await (const message of sdk.query({ prompt: 'hi', options })) {
+          if (message === last) delete last.model_usage_since_last_result[HAIKU];
+        }
+
+        assert.deepEqual(unattributed(exporter.getFinishedSpans()), [missingHaiku]);
+      });
+
       it('keeps the usage from before a /clear, which resets the totals', async () => {
         const spans = await replay([
           ...withSubagent,
